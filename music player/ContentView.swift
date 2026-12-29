@@ -5,6 +5,7 @@ import Combine
 import UniformTypeIdentifiers
 import AVKit
 import PhotosUI
+import os
 
 // MARK: - Модель трека
 struct Track: Identifiable, Hashable {
@@ -12,10 +13,70 @@ struct Track: Identifiable, Hashable {
     let url: URL
     let title: String
     let artist: String
+    let album: String
+    let isFromTelegram: Bool
+    
+    init(url: URL, title: String, artist: String, album: String = "Неизвестный альбом", isFromTelegram: Bool = false) {
+        self.url = url
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.isFromTelegram = isFromTelegram
+    }
+    
+    static func == (lhs: Track, rhs: Track) -> Bool {
+        lhs.url == rhs.url
+    }
     
     func hash(into hasher: inout Hasher) {
         hasher.combine(url)
     }
+}
+
+// MARK: - Склонение числительных для UI
+func russianCount(_ count: Int, one: String, few: String, many: String) -> String {
+    let mod100 = abs(count) % 100
+    let mod10 = abs(count) % 10
+    let word: String
+    if mod100 >= 11 && mod100 <= 14 {
+        word = many
+    } else if mod10 == 1 {
+        word = one
+    } else if mod10 >= 2 && mod10 <= 4 {
+        word = few
+    } else {
+        word = many
+    }
+    return "\(count) \(word)"
+}
+
+// MARK: - Модели плейлиста, автора и альбома
+struct Playlist: Identifiable, Codable, Hashable {
+    let id: UUID
+    var name: String
+    var trackFileNames: [String]
+    var createdAt: Date
+    
+    init(id: UUID = UUID(), name: String, trackFileNames: [String] = [], createdAt: Date = Date()) {
+        self.id = id
+        self.name = name
+        self.trackFileNames = trackFileNames
+        self.createdAt = createdAt
+    }
+}
+
+struct ArtistGroup: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let tracks: [Track]
+    let albums: [AlbumGroup]
+}
+
+struct AlbumGroup: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let artistDisplay: String
+    let tracks: [Track]
 }
 
 // MARK: - Модель строки текста
@@ -71,6 +132,74 @@ enum AppTheme: Int, CaseIterable {
     }
 }
 
+// MARK: - Адаптивный трекер динамического диапазона для реакции на бит
+private struct AdaptiveLevelTracker {
+    var avg: Float = 0.0
+    var peak: Float = 0.22
+    var floor: Float = 0.025
+    var ceilingPressure: Float = 0.0
+    var headroomScale: Float = 1.0
+
+    mutating func reset() {
+        avg = 0.0
+        peak = 0.22
+        floor = 0.025
+        ceilingPressure = 0.0
+        headroomScale = 1.0
+    }
+
+    mutating func process(_ raw: Float, minFloor: Float = 0.022, minSpan: Float = 0.14) -> Float {
+        let x = max(0.0, raw)
+        if x < 0.008 {
+            avg *= 0.92
+            ceilingPressure *= 0.96
+            return 0.0
+        }
+
+        // Медленное скользящее среднее громкости трека (~0.8 сек)
+        avg += 0.032 * (x - avg)
+
+        // Нижняя граница быстро опускается в тихих местах и плавно поднимается на плотных громких треках
+        if x < floor {
+            floor += 0.25 * (x - floor)
+        } else {
+            floor += 0.012 * (x - floor)
+        }
+        floor = max(minFloor, floor)
+
+        // Верхняя граница быстро ловит пики и медленно спадает
+        if x > peak {
+            peak = x
+        } else {
+            peak = max(x, max(peak * 0.9965, minFloor + minSpan))
+        }
+
+        // На громком пережатом треке подтягиваем пол и расширяем диапазон, если отклик упирается в потолок
+        let effectiveFloor = max(minFloor, min(floor, avg * 0.82))
+        let baseSpan = max(peak - effectiveFloor, minSpan)
+        let effectiveSpan = baseSpan * headroomScale
+
+        let absoluteNorm = (x - effectiveFloor) / max(effectiveSpan, 0.08)
+        let transientBoost = max(0.0, (x - avg) / max(effectiveSpan * 0.55, 0.06))
+        let blended = max(0.0, min(1.0, 0.68 * absoluteNorm + 0.32 * transientBoost))
+
+        // Отслеживаем давление у потолка: если трек постоянно залипает наверху — расширяем диапазон отклика
+        if blended > 0.84 {
+            ceilingPressure = min(1.0, ceilingPressure + 0.065)
+        } else if blended < 0.62 {
+            ceilingPressure = max(0.0, ceilingPressure - 0.025)
+        }
+
+        if ceilingPressure > 0.30 {
+            headroomScale = min(2.4, headroomScale + 0.022 * ceilingPressure)
+        } else if ceilingPressure < 0.12 {
+            headroomScale = max(1.0, headroomScale - 0.006)
+        }
+
+        return blended
+    }
+}
+
 // MARK: - Гибридный плеер с эквалайзером и автоматическим фолбеком
 class AVAudioPlayerWithEQ: NSObject, AVAudioPlayerDelegate {
     private var engine: AVAudioEngine?
@@ -91,8 +220,21 @@ class AVAudioPlayerWithEQ: NSObject, AVAudioPlayerDelegate {
     private var totalFrames: AVAudioFramePosition = 0
     private var isSeeking = false
     
+    // Реалтайм-анализ уровня сигнала и баса для пульсации фона
+    private var meterLock = os_unfair_lock()
+    private var hasInstalledTap = false
+    private var tapLowPassState: Float = 0
+    private var bassTracker = AdaptiveLevelTracker()
+    private var overallTracker = AdaptiveLevelTracker()
+    private var rawBassLevel: Float = 0
+    private var rawOverallLevel: Float = 0
+    private var currentVolumeSnapshot: Float = 1.0
+    
     var volume: Float = 1.0 {
         didSet {
+            os_unfair_lock_lock(&meterLock)
+            currentVolumeSnapshot = volume
+            os_unfair_lock_unlock(&meterLock)
             if useFallback {
                 fallbackPlayer?.volume = volume
             } else {
@@ -178,14 +320,20 @@ class AVAudioPlayerWithEQ: NSObject, AVAudioPlayerDelegate {
             
             try engine.start()
             self.useFallback = false
+            installAudioMeterTap(on: eqNode)
             scheduleFile()
         } catch {
             print("AVAudioEngine setup failed, falling back to AVAudioPlayer: \(error)")
             self.useFallback = true
             self.fallbackPlayer = try AVAudioPlayer(contentsOf: url)
             self.fallbackPlayer?.delegate = self
+            self.fallbackPlayer?.isMeteringEnabled = true
             self.fallbackPlayer?.prepareToPlay()
         }
+    }
+    
+    deinit {
+        removeAudioMeterTap()
     }
     
     func play() {
@@ -212,9 +360,115 @@ class AVAudioPlayerWithEQ: NSObject, AVAudioPlayerDelegate {
         if useFallback {
             fallbackPlayer?.stop()
         } else {
+            removeAudioMeterTap()
             playerNode?.stop()
             engine?.stop()
         }
+        resetAudioLevels()
+    }
+    
+    private func installAudioMeterTap(on node: AVAudioUnitEQ) {
+        guard !hasInstalledTap else { return }
+        let tapFormat = node.outputFormat(forBus: 0)
+        guard tapFormat.sampleRate > 0 && tapFormat.channelCount > 0 else { return }
+        
+        node.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { [weak self] buffer, _ in
+            guard let self = self,
+                  let channelData = buffer.floatChannelData else { return }
+            let frameLength = Int(buffer.frameLength)
+            guard frameLength > 0 else { return }
+            
+            let channelCount = Int(buffer.format.channelCount)
+            let sr = Float(buffer.format.sampleRate > 0 ? buffer.format.sampleRate : 44100)
+            
+            // Однополюсный фильтр нижних частот (~180 Гц) для выделения удара баса/бочки
+            let dt = 1.0 / sr
+            let rc = Float(1.0 / (2.0 * Float.pi * 180.0))
+            let alpha = dt / (rc + dt)
+            
+            os_unfair_lock_lock(&self.meterLock)
+            var lp = self.tapLowPassState
+            let vol = self.currentVolumeSnapshot
+            os_unfair_lock_unlock(&self.meterLock)
+            
+            var fullSumSq: Float = 0
+            var bassSumSq: Float = 0
+            let ch0 = channelData[0]
+            let ch1 = channelCount > 1 ? channelData[1] : ch0
+            
+            for i in 0..<frameLength {
+                let sample = (ch0[i] + ch1[i]) * 0.5
+                lp += alpha * (sample - lp)
+                fullSumSq += sample * sample
+                bassSumSq += lp * lp
+            }
+            
+            let fullRMS = sqrtf(fullSumSq / Float(frameLength))
+            let bassRMS = sqrtf(bassSumSq / Float(frameLength))
+            
+            os_unfair_lock_lock(&self.meterLock)
+            self.tapLowPassState = lp
+            // Компенсируем громкость внутри приложения, чтобы подсветка оставалась живой на тихой громкости
+            let compensation: Float = vol < 0.02 ? 0.0 : (1.0 / max(vol, 0.15))
+            let adjBass = bassRMS * compensation
+            let adjFull = fullRMS * compensation
+            
+            // Адаптивная нормализация с автоматическим расширением диапазона при залипании у потолка
+            let normBass = self.bassTracker.process(adjBass * 1.45, minFloor: 0.022, minSpan: 0.14)
+            let normFull = self.overallTracker.process(adjFull * 1.30, minFloor: 0.022, minSpan: 0.14)
+            
+            self.rawBassLevel = powf(normBass, 1.28)
+            self.rawOverallLevel = powf(normFull, 1.15)
+            os_unfair_lock_unlock(&self.meterLock)
+        }
+        hasInstalledTap = true
+    }
+    
+    private func removeAudioMeterTap() {
+        guard hasInstalledTap else { return }
+        eqNode?.removeTap(onBus: 0)
+        hasInstalledTap = false
+    }
+    
+    private func resetAudioLevels() {
+        os_unfair_lock_lock(&meterLock)
+        tapLowPassState = 0
+        rawBassLevel = 0
+        rawOverallLevel = 0
+        bassTracker.reset()
+        overallTracker.reset()
+        os_unfair_lock_unlock(&meterLock)
+    }
+    
+    /// Возвращает текущие нормализованные уровни баса и общей громкости (0...1)
+    func currentAudioLevels() -> (bass: Float, overall: Float) {
+        guard isPlaying else { return (0, 0) }
+        
+        if useFallback {
+            guard let player = fallbackPlayer else { return (0, 0) }
+            player.updateMeters()
+            let avgDB = player.averagePower(forChannel: 0)
+            let peakDB = player.peakPower(forChannel: 0)
+            let avgLin = max(0.0, min(1.0, powf(10.0, avgDB / 20.0)))
+            let peakLin = max(0.0, min(1.0, powf(10.0, peakDB / 20.0)))
+            
+            os_unfair_lock_lock(&meterLock)
+            let vol = currentVolumeSnapshot
+            let compensation: Float = vol < 0.02 ? 0.0 : (1.0 / max(vol, 0.15))
+            let adjAvg = avgLin * compensation
+            let adjPeak = peakLin * compensation
+            let normPeak = bassTracker.process(adjPeak, minFloor: 0.04, minSpan: 0.16)
+            let normAvg = overallTracker.process(adjAvg, minFloor: 0.04, minSpan: 0.16)
+            os_unfair_lock_unlock(&meterLock)
+            
+            return (powf(normPeak, 1.28), powf(normAvg, 1.15))
+        }
+        
+        os_unfair_lock_lock(&meterLock)
+        let bass = rawBassLevel
+        let overall = rawOverallLevel
+        os_unfair_lock_unlock(&meterLock)
+        return (bass, overall)
     }
     
     func seek(to time: TimeInterval) {
@@ -422,6 +676,7 @@ class PlaybackTime: ObservableObject {
 struct TrackMetadataOverride: Codable {
     var title: String
     var artist: String
+    var album: String?
 }
 
 class TrackMetadataManager: ObservableObject {
@@ -439,12 +694,14 @@ class TrackMetadataManager: ObservableObject {
         store[url.lastPathComponent] != nil
     }
 
-    func setMetadata(title: String, artist: String, for url: URL) {
+    func setMetadata(title: String, artist: String, album: String, for url: URL) {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAlbum = album.trimmingCharacters(in: .whitespacesAndNewlines)
         store[url.lastPathComponent] = TrackMetadataOverride(
             title: trimmedTitle.isEmpty ? url.lastPathComponent : trimmedTitle,
-            artist: trimmedArtist.isEmpty ? "Локальный файл" : trimmedArtist
+            artist: trimmedArtist.isEmpty ? "Локальный файл" : trimmedArtist,
+            album: trimmedAlbum.isEmpty ? "Неизвестный альбом" : trimmedAlbum
         )
         save()
         objectWillChange.send()
@@ -470,10 +727,135 @@ class TrackMetadataManager: ObservableObject {
     }
 }
 
+// MARK: - Менеджер плейлистов
+class PlaylistManager: ObservableObject {
+    static let shared = PlaylistManager()
+    private let storageKey = "userPlaylists_v1"
+    @Published private(set) var playlists: [Playlist] = []
+
+    init() { load() }
+
+    @discardableResult
+    func createPlaylist(name: String) -> Playlist? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let playlist = Playlist(name: trimmed)
+        playlists.append(playlist)
+        save()
+        return playlist
+    }
+
+    func renamePlaylist(id: UUID, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = playlists.firstIndex(where: { $0.id == id }) else { return }
+        playlists[idx].name = trimmed
+        save()
+    }
+
+    func deletePlaylist(id: UUID) {
+        playlists.removeAll { $0.id == id }
+        save()
+    }
+
+    func deletePlaylists(at offsets: IndexSet) {
+        playlists.remove(atOffsets: offsets)
+        save()
+    }
+
+    func playlist(withID id: UUID) -> Playlist? {
+        playlists.first { $0.id == id }
+    }
+
+    func contains(_ url: URL, in playlistID: UUID) -> Bool {
+        guard let pl = playlist(withID: playlistID) else { return false }
+        return pl.trackFileNames.contains(url.lastPathComponent)
+    }
+
+    func addTrack(_ url: URL, to playlistID: UUID) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        let fileName = url.lastPathComponent
+        if !playlists[idx].trackFileNames.contains(fileName) {
+            playlists[idx].trackFileNames.append(fileName)
+            save()
+        }
+    }
+
+    func removeTrack(_ url: URL, from playlistID: UUID) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        let fileName = url.lastPathComponent
+        playlists[idx].trackFileNames.removeAll { $0 == fileName }
+        save()
+    }
+
+    func toggleTrack(_ url: URL, in playlistID: UUID) {
+        if contains(url, in: playlistID) {
+            removeTrack(url, from: playlistID)
+        } else {
+            addTrack(url, to: playlistID)
+        }
+    }
+
+    func removeTracks(at offsets: IndexSet, from playlistID: UUID, visibleTracks: [Track]) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        let toRemove = Set(offsets.compactMap { visibleTracks.indices.contains($0) ? visibleTracks[$0].url.lastPathComponent : nil })
+        playlists[idx].trackFileNames.removeAll { toRemove.contains($0) }
+        save()
+    }
+
+    func moveTracks(from source: IndexSet, to destination: Int, in playlistID: UUID, library: [Track]) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        var resolved = tracks(for: playlists[idx], in: library).map { $0.url.lastPathComponent }
+        resolved.move(fromOffsets: source, toOffset: destination)
+        let resolvedSet = Set(resolved)
+        let missing = playlists[idx].trackFileNames.filter { !resolvedSet.contains($0) }
+        playlists[idx].trackFileNames = resolved + missing
+        save()
+    }
+
+    func removeDeletedTrackReferences(for url: URL) {
+        let fileName = url.lastPathComponent
+        var changed = false
+        for i in playlists.indices {
+            let before = playlists[i].trackFileNames.count
+            playlists[i].trackFileNames.removeAll { $0 == fileName }
+            if playlists[i].trackFileNames.count != before { changed = true }
+        }
+        if changed { save() }
+    }
+
+    func removeAllTrackReferences() {
+        var changed = false
+        for i in playlists.indices where !playlists[i].trackFileNames.isEmpty {
+            playlists[i].trackFileNames.removeAll()
+            changed = true
+        }
+        if changed { save() }
+    }
+
+    func tracks(for playlist: Playlist, in library: [Track]) -> [Track] {
+        let lookup = Dictionary(uniqueKeysWithValues: library.map { ($0.url.lastPathComponent, $0) })
+        return playlist.trackFileNames.compactMap { lookup[$0] }
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(playlists) {
+            UserDefaults.standard.set(data, forKey: storageKey)
+        }
+    }
+
+    private func load() {
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode([Playlist].self, from: data)
+        else { return }
+        playlists = decoded
+    }
+}
+
 // MARK: - Менеджер пользовательских обложек треков
 class ArtworkManager: ObservableObject {
     static let shared = ArtworkManager()
     private var cache: [String: UIImage] = [:]
+    private let embeddedCache = NSCache<NSString, UIImage>()
 
     private var artworkDirectory: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -502,6 +884,44 @@ class ArtworkManager: ObservableObject {
         return image
     }
 
+    func cachedArtwork(for trackURL: URL) -> UIImage? {
+        if let custom = artwork(for: trackURL) { return custom }
+        if let cached = embeddedCache.object(forKey: trackURL.lastPathComponent as NSString) {
+            return cached
+        }
+        return nil
+    }
+
+    func loadArtwork(for trackURL: URL, completion: @escaping (UIImage?) -> Void) {
+        if let cached = cachedArtwork(for: trackURL) {
+            completion(cached)
+            return
+        }
+        let key = trackURL.lastPathComponent as NSString
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            var found: UIImage?
+            let playableURL = TelegramManager.shared.existingPlayableURL(for: trackURL)
+            if let localURL = playableURL {
+                let asset = AVAsset(url: localURL)
+                for item in asset.metadata where item.commonKey == .commonKeyArtwork {
+                    if let data = item.dataValue, let img = UIImage(data: data) {
+                        found = img
+                        break
+                    }
+                }
+            }
+            if found == nil && TelegramManager.shared.isTelegramTrack(trackURL) {
+                found = TelegramManager.shared.thumbnailImage(for: trackURL)
+            }
+            if let img = found {
+                self?.embeddedCache.setObject(img, forKey: key)
+            }
+            DispatchQueue.main.async {
+                completion(found)
+            }
+        }
+    }
+
     func setArtwork(_ image: UIImage, for trackURL: URL) {
         guard let data = image.jpegData(compressionQuality: 0.85) else { return }
         try? data.write(to: fileURL(for: trackURL), options: .atomic)
@@ -512,7 +932,15 @@ class ArtworkManager: ObservableObject {
     func removeArtwork(for trackURL: URL) {
         try? FileManager.default.removeItem(at: fileURL(for: trackURL))
         cache.removeValue(forKey: trackURL.lastPathComponent)
+        embeddedCache.removeObject(forKey: trackURL.lastPathComponent as NSString)
         objectWillChange.send()
+    }
+
+    func invalidateEmbeddedCache(for fileName: String) {
+        embeddedCache.removeObject(forKey: fileName as NSString)
+        DispatchQueue.main.async {
+            self.objectWillChange.send()
+        }
     }
 }
 
@@ -522,10 +950,13 @@ class MusicManager: NSObject, ObservableObject {
     @Published var audioPlayer: AVAudioPlayerWithEQ?
     
     @Published var tracks: [Track] = []
+    private var baseQueue: [Track] = []
     private var shuffledTracks: [Track] = []
     
     @Published var isPlaying = false
+    @Published var isLoadingTrack = false
     @Published var currentTrackIndex = 0
+    private var pendingPlayToken: UUID? = nil
     
     @Published var volume: Float = 0.7 {
         didSet { applyVolumeChange() }
@@ -535,6 +966,7 @@ class MusicManager: NSObject, ObservableObject {
     @Published var repeatMode: RepeatMode = .none
     
     @Published var currentArtwork: UIImage?
+    @Published var isArtworkLowRes: Bool = false
     @Published var gradientColors: [Color] = [Color(.systemGray5), Color(.systemGray3)]
     @Published var trackDuration: TimeInterval = 0
     
@@ -550,13 +982,81 @@ class MusicManager: NSObject, ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private let systemVolumeView = MPVolumeView(frame: .zero)
 
+    var activeBaseQueue: [Track] {
+        baseQueue.isEmpty ? tracks : baseQueue
+    }
+
     var currentList: [Track] {
-        return shuffleOn ? shuffledTracks : tracks
+        return shuffleOn ? shuffledTracks : activeBaseQueue
     }
 
     var currentTrack: Track? {
         guard !currentList.isEmpty && currentTrackIndex < currentList.count else { return nil }
         return currentList[currentTrackIndex]
+    }
+
+    func isCurrentTrack(_ url: URL) -> Bool {
+        if let playing = audioPlayer?.url, playing.lastPathComponent == url.lastPathComponent {
+            return true
+        }
+        if isLoadingTrack, let current = currentTrack, current.url.lastPathComponent == url.lastPathComponent {
+            return true
+        }
+        return false
+    }
+
+    var artists: [ArtistGroup] {
+        let grouped = Dictionary(grouping: tracks) { track in
+            let normalized = track.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return normalized.isEmpty ? "локальный файл" : normalized
+        }
+        return grouped.map { key, artistTracks in
+            let displayName = artistTracks.first?.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = (displayName?.isEmpty == false) ? displayName! : "Локальный файл"
+            let sortedTracks = artistTracks.sorted {
+                $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
+            let artistAlbums = Self.buildAlbums(from: sortedTracks)
+            return ArtistGroup(id: key, name: name, tracks: sortedTracks, albums: artistAlbums)
+        }
+        .sorted { a, b in
+            let aUnknown = a.id == "локальный файл"
+            let bUnknown = b.id == "локальный файл"
+            if aUnknown != bUnknown { return !aUnknown }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+    }
+
+    var albums: [AlbumGroup] {
+        Self.buildAlbums(from: tracks)
+    }
+
+    private static func buildAlbums(from sourceTracks: [Track]) -> [AlbumGroup] {
+        let grouped = Dictionary(grouping: sourceTracks) { track in
+            let normalized = track.album.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return normalized.isEmpty ? "неизвестный альбом" : normalized
+        }
+        return grouped.map { key, albumTracks in
+            let rawTitle = albumTracks.first?.album.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let title = rawTitle.isEmpty ? "Неизвестный альбом" : rawTitle
+            let uniqueArtists = Set(albumTracks.map { $0.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            let artistDisplay: String
+            if uniqueArtists.count == 1, let firstArtist = albumTracks.first?.artist {
+                artistDisplay = firstArtist
+            } else {
+                artistDisplay = "Разные исполнители"
+            }
+            let sortedTracks = albumTracks.sorted {
+                $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
+            return AlbumGroup(id: key, title: title, artistDisplay: artistDisplay, tracks: sortedTracks)
+        }
+        .sorted { a, b in
+            let aUnknown = a.id == "неизвестный альбом"
+            let bUnknown = b.id == "неизвестный альбом"
+            if aUnknown != bUnknown { return !aUnknown }
+            return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+        }
     }
 
     override init() {
@@ -566,7 +1066,6 @@ class MusicManager: NSObject, ObservableObject {
         loadTracksFromDisk()
         setupVolumeObservation()
         setupInterruptionObserving()
-        _ = PhoneConnectivityManager.shared
         
         DispatchQueue.main.async {
             self.syncVolumeWithCurrentMode()
@@ -585,7 +1084,7 @@ class MusicManager: NSObject, ObservableObject {
         guard let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         do {
             let content = try fileManager.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)
-            let audioFiles = content.filter { ["mp3", "m4a", "wav"].contains($0.pathExtension.lowercased()) }
+            let audioFiles = content.filter { ["mp3", "m4a", "wav", "aac", "flac"].contains($0.pathExtension.lowercased()) }
             
             var loadedTracks: [Track] = []
             
@@ -593,47 +1092,87 @@ class MusicManager: NSObject, ObservableObject {
                 let asset = AVAsset(url: url)
                 var title = url.lastPathComponent
                 var artist = "Локальный файл"
+                var album = "Неизвестный альбом"
                 
                 for item in asset.metadata {
                     guard let key = item.commonKey else { continue }
-                    if key == .commonKeyTitle { title = item.stringValue ?? title }
-                    if key == .commonKeyArtist { artist = item.stringValue ?? artist }
+                    if key == .commonKeyTitle, let val = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                        title = val
+                    }
+                    if key == .commonKeyArtist, let val = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                        artist = val
+                    }
+                    if key == .commonKeyAlbumName, let val = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                        album = val
+                    }
                 }
 
                 if let override = TrackMetadataManager.shared.override(for: url) {
                     title = override.title
                     artist = override.artist
+                    if let overrideAlbum = override.album, !overrideAlbum.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        album = overrideAlbum
+                    }
                 }
 
-                loadedTracks.append(Track(url: url, title: title, artist: artist))
+                loadedTracks.append(Track(url: url, title: title, artist: artist, album: album, isFromTelegram: false))
             }
+
+            // Добавляем закэшированные треки из Telegram
+            loadedTracks.append(contentsOf: TelegramManager.shared.buildLibraryTracks())
             
             DispatchQueue.main.async {
-                self.tracks = loadedTracks.sorted(by: { $0.title < $1.title })
-                self.updateShuffledList()
+                let sorted = loadedTracks.sorted {
+                    $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+                }
+                self.tracks = sorted
+                let lookup = Dictionary(uniqueKeysWithValues: sorted.map { ($0.url, $0) })
+                if !self.baseQueue.isEmpty {
+                    self.baseQueue = self.baseQueue.compactMap { lookup[$0.url] }
+                }
+                if !self.shuffledTracks.isEmpty {
+                    self.shuffledTracks = self.shuffledTracks.compactMap { lookup[$0.url] }
+                }
+                if self.shuffledTracks.isEmpty || !self.shuffleOn {
+                    self.updateShuffledList()
+                }
+                if let playingURL = self.audioPlayer?.url,
+                   let idx = self.currentList.firstIndex(where: { $0.url.lastPathComponent == playingURL.lastPathComponent }) {
+                    self.currentTrackIndex = idx
+                } else if self.currentTrackIndex >= self.currentList.count {
+                    self.currentTrackIndex = 0
+                }
             }
         } catch { print("Disk error: \(error)") }
     }
     
-    /// Возвращает название и исполнителя, прочитанные напрямую из тегов файла (без пользовательских правок)
-    func originalMetadata(for url: URL) -> (title: String, artist: String) {
+    /// Возвращает название, исполнителя и альбом, прочитанные напрямую из тегов файла (без пользовательских правок)
+    func originalMetadata(for url: URL) -> (title: String, artist: String, album: String) {
         let asset = AVAsset(url: url)
         var title = url.lastPathComponent
         var artist = "Локальный файл"
+        var album = "Неизвестный альбом"
         for item in asset.metadata {
             guard let key = item.commonKey else { continue }
-            if key == .commonKeyTitle { title = item.stringValue ?? title }
-            if key == .commonKeyArtist { artist = item.stringValue ?? artist }
+            if key == .commonKeyTitle, let val = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                title = val
+            }
+            if key == .commonKeyArtist, let val = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                artist = val
+            }
+            if key == .commonKeyAlbumName, let val = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                album = val
+            }
         }
-        return (title, artist)
+        return (title, artist, album)
     }
 
-    /// Сохраняет отредактированные метаданные (название/исполнитель) для трека и обновляет UI
-    func updateMetadata(title: String, artist: String, for url: URL) {
-        TrackMetadataManager.shared.setMetadata(title: title, artist: artist, for: url)
+    /// Сохраняет отредактированные метаданные (название/исполнитель/альбом) для трека и обновляет UI
+    func updateMetadata(title: String, artist: String, album: String, for url: URL) {
+        TrackMetadataManager.shared.setMetadata(title: title, artist: artist, album: album, for: url)
         loadTracksFromDisk()
 
-        if audioPlayer?.url == url {
+        if audioPlayer?.url?.lastPathComponent == url.lastPathComponent {
             let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
             currentTitle = trimmedTitle.isEmpty ? url.lastPathComponent : trimmedTitle
@@ -647,7 +1186,7 @@ class MusicManager: NSObject, ObservableObject {
         TrackMetadataManager.shared.resetMetadata(for: url)
         loadTracksFromDisk()
 
-        if audioPlayer?.url == url {
+        if audioPlayer?.url?.lastPathComponent == url.lastPathComponent {
             let original = originalMetadata(for: url)
             currentTitle = original.title
             currentArtist = original.artist
@@ -658,7 +1197,7 @@ class MusicManager: NSObject, ObservableObject {
     /// Сохраняет пользовательскую обложку для трека и обновляет UI, если он играет сейчас
     func updateArtwork(_ image: UIImage, for url: URL) {
         ArtworkManager.shared.setArtwork(image, for: url)
-        if audioPlayer?.url == url {
+        if audioPlayer?.url?.lastPathComponent == url.lastPathComponent {
             currentArtwork = image
             gradientColors = image.extractGradientColors()
             updateNowPlaying()
@@ -668,7 +1207,7 @@ class MusicManager: NSObject, ObservableObject {
     /// Удаляет пользовательскую обложку и возвращается к обложке из тегов файла (если есть)
     func removeCustomArtwork(for url: URL) {
         ArtworkManager.shared.removeArtwork(for: url)
-        if audioPlayer?.url == url {
+        if audioPlayer?.url?.lastPathComponent == url.lastPathComponent {
             fetchArtwork(for: url)
             updateNowPlaying()
         }
@@ -716,12 +1255,25 @@ class MusicManager: NSObject, ObservableObject {
     }
 
     func deleteTrack(at offsets: IndexSet) {
-        offsets.forEach { try? FileManager.default.removeItem(at: tracks[$0].url) }
+        offsets.forEach {
+            let track = tracks[$0]
+            if track.isFromTelegram {
+                TelegramManager.shared.removeDownloadedFile(for: track.url)
+            } else {
+                try? FileManager.default.removeItem(at: track.url)
+                PlaylistManager.shared.removeDeletedTrackReferences(for: track.url)
+            }
+        }
         loadTracksFromDisk()
     }
 
     func deleteTrack(track: Track) {
-        try? FileManager.default.removeItem(at: track.url)
+        if track.isFromTelegram {
+            TelegramManager.shared.removeDownloadedFile(for: track.url)
+        } else {
+            try? FileManager.default.removeItem(at: track.url)
+            PlaylistManager.shared.removeDeletedTrackReferences(for: track.url)
+        }
         loadTracksFromDisk()
     }
 
@@ -729,12 +1281,16 @@ class MusicManager: NSObject, ObservableObject {
         audioPlayer?.stop()
         isPlaying = false
         
-        for track in tracks {
+        for track in tracks where !track.isFromTelegram {
             try? FileManager.default.removeItem(at: track.url)
         }
+        TelegramManager.shared.clearTempCache()
+        TelegramManager.shared.clearAllPermanentDownloads()
+        PlaylistManager.shared.removeAllTrackReferences()
+        loadTracksFromDisk()
         
         DispatchQueue.main.async {
-            self.tracks.removeAll()
+            self.baseQueue.removeAll()
             self.shuffledTracks.removeAll()
             self.currentArtwork = nil
             self.gradientColors = [Color(.systemGray5), Color(.systemGray4), Color(.systemGray3)]
@@ -742,29 +1298,104 @@ class MusicManager: NSObject, ObservableObject {
             self.currentArtist = ""
             self.currentTime = 0
             self.trackDuration = 0
+            self.currentTrackIndex = 0
+            self.isLoadingTrack = false
             self.updateNowPlaying()
         }
     }
 
     private func updateShuffledList() {
-        shuffledTracks = tracks.shuffled()
-        if let playingURL = audioPlayer?.url, let newIndex = shuffledTracks.firstIndex(where: { $0.url == playingURL }) {
+        let source = activeBaseQueue
+        shuffledTracks = source.shuffled()
+        if let playingURL = audioPlayer?.url,
+           let newIndex = shuffledTracks.firstIndex(where: { $0.url.lastPathComponent == playingURL.lastPathComponent }) {
             currentTrackIndex = newIndex
         }
     }
 
+    func playShuffled(in list: [Track]) {
+        guard !list.isEmpty else { return }
+        baseQueue = list
+        shuffledTracks = list.shuffled()
+        shuffleOn = true
+        playTrack(at: 0, in: nil)
+    }
+
     func playTrack(at index: Int, in list: [Track]? = nil) {
-        let activeList = list ?? currentList
-        guard !activeList.isEmpty else { return }
-        let safeIndex = (index < 0) ? 0 : (index >= activeList.count ? 0 : index)
-        currentTrackIndex = safeIndex
+        if let list = list {
+            guard !list.isEmpty else { return }
+            let clamped = max(0, min(index, list.count - 1))
+            baseQueue = list
+            if shuffleOn {
+                let picked = list[clamped]
+                var rest = list
+                rest.remove(at: clamped)
+                shuffledTracks = [picked] + rest.shuffled()
+                currentTrackIndex = 0
+            } else {
+                currentTrackIndex = clamped
+            }
+        } else {
+            let activeList = currentList
+            guard !activeList.isEmpty else { return }
+            currentTrackIndex = max(0, min(index, activeList.count - 1))
+        }
         
+        let activeList = currentList
+        guard !activeList.isEmpty && currentTrackIndex < activeList.count else { return }
         let track = activeList[currentTrackIndex]
+        let token = UUID()
+        pendingPlayToken = token
+
+        if track.isFromTelegram {
+            if let localURL = TelegramManager.shared.existingPlayableURL(for: track.url) {
+                isLoadingTrack = false
+                startPlayback(of: track, fileURL: localURL, activeList: activeList, trackIndex: currentTrackIndex)
+            } else {
+                // Показываем трек сразу, грузим файл из Telegram (постоянно или во временный кэш)
+                audioPlayer?.onFinishPlaying = nil
+                audioPlayer?.stop()
+                isPlaying = false
+                isLoadingTrack = true
+                currentTitle = track.title
+                currentArtist = track.artist
+                fetchArtwork(for: track.url)
+
+                let savePermanent = TelegramManager.shared.autoDownloadPermanent
+                let capturedIndex = currentTrackIndex
+                Task {
+                    do {
+                        let resolvedURL = try await TelegramManager.shared.ensureTrackFile(
+                            for: track.url,
+                            permanent: savePermanent,
+                            priority: 32
+                        )
+                        await MainActor.run {
+                            guard self.pendingPlayToken == token else { return }
+                            self.isLoadingTrack = false
+                            self.startPlayback(of: track, fileURL: resolvedURL, activeList: activeList, trackIndex: capturedIndex)
+                        }
+                    } catch {
+                        print("Telegram download error: \(error)")
+                        await MainActor.run {
+                            guard self.pendingPlayToken == token else { return }
+                            self.isLoadingTrack = false
+                        }
+                    }
+                }
+            }
+        } else {
+            isLoadingTrack = false
+            startPlayback(of: track, fileURL: track.url, activeList: activeList, trackIndex: currentTrackIndex)
+        }
+    }
+
+    private func startPlayback(of track: Track, fileURL: URL, activeList: [Track], trackIndex: Int) {
         do {
             audioPlayer?.onFinishPlaying = nil // Clear old callback securely
             audioPlayer?.stop() // Prevent ghostly double playback
             
-            audioPlayer = try AVAudioPlayerWithEQ(contentsOf: track.url)
+            audioPlayer = try AVAudioPlayerWithEQ(contentsOf: fileURL)
             
             audioPlayer?.onFinishPlaying = { [weak self] in
                 guard let self = self else { return }
@@ -798,6 +1429,9 @@ class MusicManager: NSObject, ObservableObject {
             
             startTimer()
             updateNowPlaying()
+
+            // В фоне предзагружаем ±2 соседних Telegram-трека из текущей очереди
+            TelegramManager.shared.prefetchNeighbors(around: trackIndex, in: activeList)
         } catch { print("Play error: \(error)") }
     }
 
@@ -882,22 +1516,46 @@ class MusicManager: NSObject, ObservableObject {
     }
 
     private func fetchArtwork(for url: URL) {
-        self.currentArtwork = nil
+        let hadArtwork = (self.currentArtwork != nil)
+        var resolvedImage: UIImage? = nil
+        var isLowRes = false
 
         if let custom = ArtworkManager.shared.artwork(for: url) {
-            self.currentArtwork = custom
-            self.gradientColors = custom.extractGradientColors()
-            return
-        }
-
-        let asset = AVAsset(url: url)
-        for item in asset.metadata where item.commonKey == .commonKeyArtwork {
-            if let data = item.dataValue, let img = UIImage(data: data) {
-                self.currentArtwork = img
-                self.gradientColors = img.extractGradientColors()
+            resolvedImage = custom
+            isLowRes = false
+        } else {
+            if let localURL = TelegramManager.shared.existingPlayableURL(for: url) {
+                let asset = AVAsset(url: localURL)
+                for item in asset.metadata where item.commonKey == .commonKeyArtwork {
+                    if let data = item.dataValue, let img = UIImage(data: data) {
+                        resolvedImage = img
+                        isLowRes = false
+                        break
+                    }
+                }
+            }
+            if resolvedImage == nil && TelegramManager.shared.isTelegramTrack(url),
+               let thumb = TelegramManager.shared.thumbnailImage(for: url) {
+                resolvedImage = thumb
+                // Мини-обложка Telegram (~40×40) считается низким качеством, пока файл не скачан
+                isLowRes = (TelegramManager.shared.existingPlayableURL(for: url) == nil)
             }
         }
-        if self.currentArtwork == nil {
+
+        if let img = resolvedImage {
+            let apply = {
+                self.currentArtwork = img
+                self.isArtworkLowRes = isLowRes
+                self.gradientColors = img.extractGradientColors()
+            }
+            if hadArtwork && !isLowRes {
+                withAnimation(.easeOut(duration: 0.45)) { apply() }
+            } else {
+                apply()
+            }
+        } else {
+            self.currentArtwork = nil
+            self.isArtworkLowRes = false
             self.gradientColors = [Color(.systemGray5), Color(.systemGray4), Color(.systemGray3)]
         }
     }
@@ -1039,6 +1697,11 @@ class MusicManager: NSObject, ObservableObject {
     
     func applyEQChanges() {
         audioPlayer?.updateEQSettings()
+    }
+    
+    func currentAudioLevels() -> (bass: Float, overall: Float) {
+        guard isPlaying, let player = audioPlayer else { return (0, 0) }
+        return player.currentAudioLevels()
     }
 }
 
@@ -1608,6 +2271,7 @@ struct MetadataEditorView: View {
 
     @State private var editedTitle: String = ""
     @State private var editedArtist: String = ""
+    @State private var editedAlbum: String = ""
     @State private var previewArtwork: UIImage? = nil
     @State private var showResetAlert = false
     @State private var showImagePicker = false
@@ -1654,6 +2318,7 @@ struct MetadataEditorView: View {
                 Section(header: Text("Метаданные трека")) {
                     TextField("Название", text: $editedTitle)
                     TextField("Исполнитель", text: $editedArtist)
+                    TextField("Альбом", text: $editedAlbum)
                 }
 
                 Section(header: Text("Файл")) {
@@ -1689,10 +2354,11 @@ struct MetadataEditorView: View {
                     let original = manager.originalMetadata(for: trackURL)
                     editedTitle = original.title
                     editedArtist = original.artist
+                    editedAlbum = original.album
                     dismiss()
                 }
             } message: {
-                Text("Название и исполнитель вернутся к значениям, прочитанным из файла.")
+                Text("Название, исполнитель и альбом вернутся к значениям, прочитанным из файла.")
             }
             .sheet(isPresented: $showImagePicker) {
                 ImagePicker { image in
@@ -1702,13 +2368,15 @@ struct MetadataEditorView: View {
             }
         }
         .onAppear {
+            let original = manager.originalMetadata(for: trackURL)
             if let override = metadataManager.override(for: trackURL) {
                 editedTitle = override.title
                 editedArtist = override.artist
+                editedAlbum = override.album ?? original.album
             } else {
-                let original = manager.originalMetadata(for: trackURL)
                 editedTitle = original.title
                 editedArtist = original.artist
+                editedAlbum = original.album
             }
             loadPreviewArtwork()
         }
@@ -1716,7 +2384,7 @@ struct MetadataEditorView: View {
     }
 
     private func saveAndDismiss() {
-        manager.updateMetadata(title: editedTitle, artist: editedArtist, for: trackURL)
+        manager.updateMetadata(title: editedTitle, artist: editedArtist, album: editedAlbum, for: trackURL)
         dismiss()
     }
 
@@ -1743,22 +2411,408 @@ struct MetadataEditorView: View {
     }
 }
 
+struct TrackArtworkView: View {
+    let url: URL?
+    var cornerRadius: CGFloat = 8
+    var placeholderIcon: String = "music.note"
+    var placeholderSize: CGFloat = 18
+    @ObservedObject private var telegram = TelegramManager.shared
+    @State private var image: UIImage? = nil
+    @State private var isLowRes: Bool = false
+
+    private var shouldBlur: Bool {
+        guard image != nil else { return false }
+        if isLowRes { return true }
+        if let url = url, telegram.isTelegramTrack(url),
+           case .downloading = telegram.state(for: url) {
+            return true
+        }
+        return false
+    }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(Color.secondary.opacity(0.15))
+            if let image = image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .scaleEffect(shouldBlur ? 1.08 : 1.0)
+                    .blur(radius: shouldBlur ? 6 : 0)
+                    .animation(.easeOut(duration: 0.45), value: shouldBlur)
+            } else {
+                Image(systemName: placeholderIcon)
+                    .foregroundColor(.gray)
+                    .font(.system(size: placeholderSize))
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .onAppear(perform: load)
+        .onChange(of: url) { _ in load() }
+        .onChange(of: url.map { telegram.state(for: $0) }) { _ in
+            if let url = url,
+               telegram.isTelegramTrack(url),
+               telegram.existingPlayableURL(for: url) != nil,
+               isLowRes {
+                load()
+            }
+        }
+    }
+
+    private func load() {
+        guard let url = url else {
+            image = nil
+            isLowRes = false
+            return
+        }
+        if let cached = ArtworkManager.shared.cachedArtwork(for: url) {
+            image = cached
+            isLowRes = telegram.isTelegramTrack(url) && telegram.existingPlayableURL(for: url) == nil
+            return
+        }
+        image = nil
+        isLowRes = false
+        ArtworkManager.shared.loadArtwork(for: url) { loaded in
+            let lowRes = telegram.isTelegramTrack(url) && telegram.existingPlayableURL(for: url) == nil
+            withAnimation(.easeOut(duration: 0.4)) {
+                self.image = loaded
+                self.isLowRes = lowRes
+            }
+        }
+    }
+}
+
+struct PlaylistArtworkView: View {
+    let tracks: [Track]
+    var size: CGFloat = 50
+    var cornerRadius: CGFloat = 8
+    @State private var images: [UIImage] = []
+
+    private var trackKey: String {
+        tracks.prefix(4).map { $0.url.lastPathComponent }.joined(separator: "|")
+    }
+
+    var body: some View {
+        ZStack {
+            if images.count >= 4 {
+                VStack(spacing: 0) {
+                    HStack(spacing: 0) {
+                        Image(uiImage: images[0]).resizable().aspectRatio(contentMode: .fill)
+                            .frame(width: size / 2, height: size / 2).clipped()
+                        Image(uiImage: images[1]).resizable().aspectRatio(contentMode: .fill)
+                            .frame(width: size / 2, height: size / 2).clipped()
+                    }
+                    HStack(spacing: 0) {
+                        Image(uiImage: images[2]).resizable().aspectRatio(contentMode: .fill)
+                            .frame(width: size / 2, height: size / 2).clipped()
+                        Image(uiImage: images[3]).resizable().aspectRatio(contentMode: .fill)
+                            .frame(width: size / 2, height: size / 2).clipped()
+                    }
+                }
+            } else if let first = images.first {
+                Image(uiImage: first)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                LinearGradient(
+                    colors: [Color.red.opacity(0.75), Color.pink.opacity(0.6)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                Image(systemName: "music.note.list")
+                    .font(.system(size: size * 0.36, weight: .medium))
+                    .foregroundColor(.white.opacity(0.9))
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .shadow(color: Color.black.opacity(0.1), radius: 3, y: 2)
+        .onAppear(perform: loadImages)
+        .onChange(of: trackKey) { _ in loadImages() }
+    }
+
+    private func loadImages() {
+        let candidates = Array(tracks.prefix(8))
+        guard !candidates.isEmpty else {
+            images = []
+            return
+        }
+        DispatchQueue.global(qos: .userInteractive).async {
+            var collected: [UIImage] = []
+            for track in candidates {
+                if collected.count >= 4 { break }
+                if let custom = ArtworkManager.shared.artwork(for: track.url) {
+                    collected.append(custom)
+                    continue
+                }
+                if let localURL = TelegramManager.shared.existingPlayableURL(for: track.url) {
+                    let asset = AVAsset(url: localURL)
+                    var added = false
+                    for item in asset.metadata where item.commonKey == .commonKeyArtwork {
+                        if let data = item.dataValue, let img = UIImage(data: data) {
+                            collected.append(img)
+                            added = true
+                            break
+                        }
+                    }
+                    if added { continue }
+                }
+                if track.isFromTelegram, let thumb = TelegramManager.shared.thumbnailImage(for: track.url) {
+                    collected.append(thumb)
+                }
+            }
+            DispatchQueue.main.async {
+                self.images = collected
+            }
+        }
+    }
+}
+
+struct PlayShuffleButtons: View {
+    let onPlay: () -> Void
+    let onShuffle: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button(action: onPlay) {
+                HStack(spacing: 6) {
+                    Image(systemName: "play.fill")
+                    Text("Слушать")
+                        .fontWeight(.semibold)
+                }
+                .font(.subheadline)
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(Color.red)
+                .cornerRadius(12)
+            }
+
+            Button(action: onShuffle) {
+                HStack(spacing: 6) {
+                    Image(systemName: "shuffle")
+                    Text("Перемешать")
+                        .fontWeight(.semibold)
+                }
+                .font(.subheadline)
+                .foregroundColor(.red)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(Color.red.opacity(0.12))
+                .cornerRadius(12)
+            }
+        }
+    }
+}
+
+struct CreatePlaylistSheet: View {
+    @Environment(\.dismiss) var dismiss
+    @AppStorage("appTheme") private var appTheme: AppTheme = .system
+
+    let title: String
+    let confirmTitle: String
+    @State private var name: String
+    let onSave: (String) -> Void
+
+    init(title: String = "Новый плейлист", initialName: String = "", confirmTitle: String = "Создать", onSave: @escaping (String) -> Void) {
+        self.title = title
+        self.confirmTitle = confirmTitle
+        self._name = State(initialValue: initialName)
+        self.onSave = onSave
+    }
+
+    private var canSave: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("Название")) {
+                    TextField("Например, В дорогу", text: $name)
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Отмена") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button(confirmTitle) {
+                        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        onSave(trimmed)
+                        dismiss()
+                    }
+                    .font(.body.weight(.bold))
+                    .disabled(!canSave)
+                }
+            }
+        }
+        .preferredColorScheme(appTheme.colorScheme)
+    }
+}
+
+struct AddToPlaylistSheet: View {
+    @Environment(\.dismiss) var dismiss
+    @AppStorage("appTheme") private var appTheme: AppTheme = .system
+    @ObservedObject var playlistManager = PlaylistManager.shared
+
+    let track: Track
+    @State private var showCreatePlaylist = false
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section {
+                    Button(action: { showCreatePlaylist = true }) {
+                        Label("Новый плейлист…", systemImage: "plus.circle.fill")
+                            .foregroundColor(.red)
+                    }
+                }
+
+                if !playlistManager.playlists.isEmpty {
+                    Section(header: Text("Плейлисты")) {
+                        ForEach(playlistManager.playlists) { playlist in
+                            let isIn = playlistManager.contains(track.url, in: playlist.id)
+                            Button(action: {
+                                playlistManager.toggleTrack(track.url, in: playlist.id)
+                            }) {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "music.note.list")
+                                        .foregroundColor(.red)
+                                        .frame(width: 26)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(playlist.name)
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                        Text(russianCount(playlist.trackFileNames.count, one: "трек", few: "трека", many: "треков"))
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    if isIn {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundColor(.red)
+                                    } else {
+                                        Image(systemName: "circle")
+                                            .foregroundColor(.secondary.opacity(0.5))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Добавить в плейлист")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showCreatePlaylist) {
+                CreatePlaylistSheet { name in
+                    if let created = playlistManager.createPlaylist(name: name) {
+                        playlistManager.addTrack(track.url, to: created.id)
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(appTheme.colorScheme)
+    }
+}
+
+struct AddTracksToPlaylistSheet: View {
+    @Environment(\.dismiss) var dismiss
+    @AppStorage("appTheme") private var appTheme: AppTheme = .system
+    @ObservedObject var manager = MusicManager.shared
+    @ObservedObject var playlistManager = PlaylistManager.shared
+
+    let playlistID: UUID
+    @State private var searchText = ""
+
+    private var filteredTracks: [Track] {
+        guard !searchText.isEmpty else { return manager.tracks }
+        return manager.tracks.filter {
+            $0.title.localizedCaseInsensitiveContains(searchText) ||
+            $0.artist.localizedCaseInsensitiveContains(searchText) ||
+            $0.album.localizedCaseInsensitiveContains(searchText)
+        }
+    }
+
+    var body: some View {
+        NavigationView {
+            Group {
+                if manager.tracks.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "music.note")
+                            .font(.system(size: 48, weight: .light))
+                            .foregroundColor(.secondary)
+                        Text("Медиатека пуста")
+                            .font(.headline)
+                        Text("Сначала добавьте треки на главном экране")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding()
+                } else {
+                    List {
+                        ForEach(filteredTracks) { track in
+                            let isIn = playlistManager.contains(track.url, in: playlistID)
+                            Button(action: {
+                                playlistManager.toggleTrack(track.url, in: playlistID)
+                            }) {
+                                HStack(spacing: 14) {
+                                    TrackArtworkView(url: track.url)
+                                        .frame(width: 44, height: 44)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(track.title)
+                                            .font(.system(size: 16))
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                        Text(track.artist)
+                                            .font(.system(size: 13))
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Image(systemName: isIn ? "checkmark.circle.fill" : "plus.circle")
+                                        .font(.system(size: 22))
+                                        .foregroundColor(isIn ? .red : .secondary.opacity(0.6))
+                                }
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                    .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Поиск треков")
+                }
+            }
+            .navigationTitle("Добавить треки")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(appTheme.colorScheme)
+    }
+}
+
 struct TrackRow: View {
     let track: Track
     let isCurrent: Bool
     let isPlaying: Bool
-    @State private var artwork: UIImage?
     @ObservedObject private var lyricsManager = LyricsManager.shared
 
     var body: some View {
         HStack(spacing: 16) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.15))
-                if let image = artwork {
-                    Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
-                } else {
-                    Image(systemName: "music.note").foregroundColor(.gray).font(.system(size: 18))
-                }
+                TrackArtworkView(url: track.url, cornerRadius: 8)
                 if lyricsManager.hasLyrics(for: track.url) {
                     VStack {
                         HStack {
@@ -1775,7 +2829,7 @@ struct TrackRow: View {
                     .padding(3)
                 }
             }
-            .frame(width: 50, height: 50).cornerRadius(8).clipped()
+            .frame(width: 50, height: 50)
             .shadow(color: Color.black.opacity(0.1), radius: 3, y: 2)
 
             VStack(alignment: .leading, spacing: 3) {
@@ -1789,25 +2843,12 @@ struct TrackRow: View {
                     .lineLimit(1)
             }
             Spacer()
+            TrackDownloadStatusBadge(track: track)
             if isCurrent && isPlaying {
                 Image(systemName: "waveform").foregroundColor(.red)
             }
         }
         .padding(.vertical, 4)
-        .onAppear {
-            if let custom = ArtworkManager.shared.artwork(for: track.url) {
-                self.artwork = custom
-                return
-            }
-            DispatchQueue.global(qos: .userInteractive).async {
-                let asset = AVAsset(url: track.url)
-                for item in asset.metadata where item.commonKey == .commonKeyArtwork {
-                    if let data = item.dataValue, let img = UIImage(data: data) {
-                        DispatchQueue.main.async { self.artwork = img }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1822,7 +2863,13 @@ struct MiniPlayer: View {
             HStack(spacing: 14) {
                 ZStack {
                     if let image = manager.currentArtwork {
-                        Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
+                        let shouldBlur = manager.isLoadingTrack || manager.isArtworkLowRes
+                        Image(uiImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .scaleEffect(shouldBlur ? 1.1 : 1.0)
+                            .blur(radius: shouldBlur ? 8 : 0)
+                            .animation(.easeOut(duration: 0.45), value: shouldBlur)
                     } else {
                         Color.primary.opacity(0.1)
                         Image(systemName: "music.note").foregroundColor(.gray)
@@ -1843,9 +2890,15 @@ struct MiniPlayer: View {
                 Spacer()
                 HStack(spacing: 20) {
                     Button(action: manager.playPause) {
-                        Image(systemName: manager.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 22))
+                        if manager.isLoadingTrack {
+                            ProgressView()
+                                .frame(width: 22, height: 22)
+                        } else {
+                            Image(systemName: manager.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 22))
+                        }
                     }
+                    .disabled(manager.isLoadingTrack)
                     Button(action: manager.nextTrack) {
                         Image(systemName: "forward.fill")
                             .font(.system(size: 22))
@@ -1867,8 +2920,16 @@ struct ImmersiveBottomBar: View {
     var body: some View {
         HStack(spacing: 14) {
             if let image = manager.currentArtwork {
-                Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
-                    .frame(width: 48, height: 48).cornerRadius(6)
+                let shouldBlur = manager.isLoadingTrack || manager.isArtworkLowRes
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .scaleEffect(shouldBlur ? 1.1 : 1.0)
+                    .blur(radius: shouldBlur ? 8 : 0)
+                    .frame(width: 48, height: 48)
+                    .cornerRadius(6)
+                    .clipped()
+                    .animation(.easeOut(duration: 0.45), value: shouldBlur)
             } else {
                 RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.2))
                     .frame(width: 48, height: 48)
@@ -1901,17 +2962,1085 @@ struct ImmersiveBottomBar: View {
     }
 }
 
-// MARK: - Главный экран
+// MARK: - Экран всех треков (Вся медиатека)
+struct AllTracksView: View {
+    @ObservedObject var manager = MusicManager.shared
+    @ObservedObject var telegram = TelegramManager.shared
+    @State private var searchText = ""
+    @State private var showFilePicker = false
+    @State private var shareURL: URL?
+    @State private var trackForPlaylist: Track?
+    @State private var trackForMetadata: Track?
+
+    private var filteredTracks: [Track] {
+        guard !searchText.isEmpty else { return manager.tracks }
+        return manager.tracks.filter {
+            $0.title.localizedCaseInsensitiveContains(searchText) ||
+            $0.artist.localizedCaseInsensitiveContains(searchText) ||
+            $0.album.localizedCaseInsensitiveContains(searchText)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            Color(UIColor.systemBackground).ignoresSafeArea()
+
+            if manager.tracks.isEmpty {
+                VStack(spacing: 14) {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 60, weight: .light))
+                        .foregroundColor(.secondary)
+                    Text("Нет треков")
+                        .font(.title3.weight(.semibold))
+                    Text("Добавьте аудиофайлы, нажав на '+'")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+            } else {
+                List {
+                    if searchText.isEmpty {
+                        PlayShuffleButtons(
+                            onPlay: {
+                                manager.shuffleOn = false
+                                manager.playTrack(at: 0, in: manager.tracks)
+                            },
+                            onShuffle: {
+                                manager.playShuffled(in: manager.tracks)
+                            }
+                        )
+                        .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 12, trailing: 20))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
+
+                    ForEach(filteredTracks) { track in
+                        TrackRow(
+                            track: track,
+                            isCurrent: manager.isCurrentTrack(track.url),
+                            isPlaying: manager.isPlaying
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            manager.shuffleOn = false
+                            let queue = manager.tracks
+                            if let i = queue.firstIndex(where: { $0.url == track.url }) {
+                                manager.playTrack(at: i, in: queue)
+                            }
+                        }
+                        .contextMenu {
+                            if track.isFromTelegram {
+                                if telegram.isPermanentlyDownloaded(track.url) {
+                                    Button(role: .destructive, action: { telegram.removeDownloadedFile(for: track.url) }) {
+                                        Label("Удалить загрузку", systemImage: "trash")
+                                    }
+                                } else {
+                                    Button(action: { telegram.downloadPermanently(track.url) }) {
+                                        Label("Скачать на устройство", systemImage: "icloud.and.arrow.down")
+                                    }
+                                }
+                            }
+                            Button(action: { trackForPlaylist = track }) {
+                                Label("Добавить в плейлист", systemImage: "text.badge.plus")
+                            }
+                            Button(action: { trackForMetadata = track }) {
+                                Label("Редактировать метаданные", systemImage: "tag")
+                            }
+                            if let shareable = telegram.existingPlayableURL(for: track.url) {
+                                Button(action: { shareURL = shareable }) {
+                                    Label("Поделиться", systemImage: "square.and.arrow.up")
+                                }
+                            }
+                            if !track.isFromTelegram {
+                                Button(role: .destructive, action: { manager.deleteTrack(track: track) }) {
+                                    Label("Удалить", systemImage: "trash")
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if track.isFromTelegram {
+                                if telegram.isPermanentlyDownloaded(track.url) {
+                                    Button(role: .destructive) { telegram.removeDownloadedFile(for: track.url) } label: {
+                                        Label("Убрать файл", systemImage: "trash")
+                                    }
+                                } else {
+                                    Button { telegram.downloadPermanently(track.url) } label: {
+                                        Label("Скачать", systemImage: "icloud.and.arrow.down")
+                                    }.tint(.blue)
+                                }
+                            } else {
+                                Button(role: .destructive) { manager.deleteTrack(track: track) } label: {
+                                    Label("Удалить", systemImage: "trash")
+                                }
+                                Button { shareURL = track.url } label: {
+                                    Label("Поделиться", systemImage: "square.and.arrow.up")
+                                }.tint(.blue)
+                            }
+                        }
+                        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                            Button { trackForPlaylist = track } label: {
+                                Label("В плейлист", systemImage: "text.badge.plus")
+                            }.tint(.red)
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                    }
+
+                    Color.clear
+                        .frame(height: 85)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                .listStyle(.plain)
+            }
+        }
+        .navigationTitle("Вся медиатека")
+        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Поиск треков")
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                HStack(spacing: 14) {
+                    Button(action: { showFilePicker = true }) {
+                        Image(systemName: "plus.circle.fill")
+                            .foregroundColor(.red)
+                    }
+                    let tgTracks = manager.tracks.filter { $0.isFromTelegram }
+                    if !tgTracks.isEmpty {
+                        Menu {
+                            if tgTracks.contains(where: { !telegram.isPermanentlyDownloaded($0.url) }) {
+                                Button(action: { telegram.downloadAllPermanently(tracks: tgTracks) }) {
+                                    Label("Скачать все из Telegram", systemImage: "icloud.and.arrow.down")
+                                }
+                            }
+                            if tgTracks.contains(where: { telegram.isPermanentlyDownloaded($0.url) }) {
+                                Button(role: .destructive, action: { telegram.removeDownloadedFiles(in: tgTracks) }) {
+                                    Label("Удалить загрузки Telegram", systemImage: "trash")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle.fill")
+                                .foregroundColor(.red)
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(item: $shareURL) { url in
+            ActivityViewController(activityItems: [url])
+        }
+        .sheet(item: $trackForPlaylist) { track in
+            AddToPlaylistSheet(track: track)
+        }
+        .sheet(item: $trackForMetadata) { track in
+            MetadataEditorView(trackURL: track.url)
+        }
+        .fileImporter(
+            isPresented: $showFilePicker,
+            allowedContentTypes: [.audio, UTType(filenameExtension: "lrc") ?? .plainText],
+            allowsMultipleSelection: true
+        ) { res in
+            if case .success(let urls) = res { manager.importTracks(from: urls) }
+        }
+    }
+}
+
+// MARK: - Экран плейлистов
+struct PlaylistsView: View {
+    @ObservedObject var manager = MusicManager.shared
+    @ObservedObject var playlistManager = PlaylistManager.shared
+
+    @State private var showCreateSheet = false
+    @State private var playlistToRename: Playlist?
+    @State private var playlistToDelete: Playlist?
+    @State private var searchText = ""
+
+    private var filteredPlaylists: [Playlist] {
+        guard !searchText.isEmpty else { return playlistManager.playlists }
+        return playlistManager.playlists.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+    }
+
+    var body: some View {
+        ZStack {
+            Color(UIColor.systemBackground).ignoresSafeArea()
+
+            if playlistManager.playlists.isEmpty {
+                VStack(spacing: 16) {
+                    Image(systemName: "music.note.list")
+                        .font(.system(size: 62, weight: .light))
+                        .foregroundColor(.secondary)
+                    Text("Нет плейлистов")
+                        .font(.title3.weight(.semibold))
+                    Text("Создайте плейлист и добавьте в него любимые треки")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 40)
+                    Button(action: { showCreateSheet = true }) {
+                        Label("Создать плейлист", systemImage: "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 11)
+                            .background(Color.red)
+                            .cornerRadius(12)
+                    }
+                    .padding(.top, 4)
+                }
+            } else {
+                List {
+                    if searchText.isEmpty {
+                        Button(action: { showCreateSheet = true }) {
+                            HStack(spacing: 14) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.secondary.opacity(0.12))
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 22, weight: .medium))
+                                        .foregroundColor(.red)
+                                }
+                                .frame(width: 52, height: 52)
+                                Text("Новый плейлист…")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundColor(.red)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                    }
+
+                    ForEach(filteredPlaylists) { playlist in
+                        let resolvedTracks = playlistManager.tracks(for: playlist, in: manager.tracks)
+                        NavigationLink(destination: PlaylistDetailView(playlistID: playlist.id)) {
+                            HStack(spacing: 14) {
+                                PlaylistArtworkView(tracks: resolvedTracks, size: 52, cornerRadius: 8)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(playlist.name)
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                    Text(russianCount(resolvedTracks.count, one: "трек", few: "трека", many: "треков"))
+                                        .font(.system(size: 14))
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .contextMenu {
+                            if !resolvedTracks.isEmpty {
+                                Button(action: {
+                                    manager.shuffleOn = false
+                                    manager.playTrack(at: 0, in: resolvedTracks)
+                                }) {
+                                    Label("Слушать", systemImage: "play.fill")
+                                }
+                                Button(action: {
+                                    manager.playShuffled(in: resolvedTracks)
+                                }) {
+                                    Label("Перемешать", systemImage: "shuffle")
+                                }
+                            }
+                            Button(action: { playlistToRename = playlist }) {
+                                Label("Переименовать", systemImage: "pencil")
+                            }
+                            Button(role: .destructive, action: { playlistToDelete = playlist }) {
+                                Label("Удалить плейлист", systemImage: "trash")
+                            }
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                playlistManager.deletePlaylist(id: playlist.id)
+                            } label: {
+                                Label("Удалить", systemImage: "trash")
+                            }
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                    }
+
+                    Color.clear
+                        .frame(height: 85)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                .listStyle(.plain)
+                .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Поиск плейлистов")
+            }
+        }
+        .navigationTitle("Плейлисты")
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button(action: { showCreateSheet = true }) {
+                    Image(systemName: "plus.circle.fill")
+                        .foregroundColor(.red)
+                }
+            }
+        }
+        .sheet(isPresented: $showCreateSheet) {
+            CreatePlaylistSheet { name in
+                playlistManager.createPlaylist(name: name)
+            }
+        }
+        .sheet(item: $playlistToRename) { playlist in
+            CreatePlaylistSheet(title: "Переименовать", initialName: playlist.name, confirmTitle: "Сохранить") { newName in
+                playlistManager.renamePlaylist(id: playlist.id, name: newName)
+            }
+        }
+        .alert(
+            "Удалить плейлист?",
+            isPresented: Binding(
+                get: { playlistToDelete != nil },
+                set: { if !$0 { playlistToDelete = nil } }
+            )
+        ) {
+            Button("Отмена", role: .cancel) { playlistToDelete = nil }
+            Button("Удалить", role: .destructive) {
+                if let pl = playlistToDelete {
+                    playlistManager.deletePlaylist(id: pl.id)
+                }
+                playlistToDelete = nil
+            }
+        } message: {
+            Text("Треки останутся в медиатеке.")
+        }
+    }
+}
+
+// MARK: - Детальный экран плейлиста
+struct PlaylistDetailView: View {
+    @Environment(\.dismiss) var dismiss
+    @ObservedObject var manager = MusicManager.shared
+    @ObservedObject var playlistManager = PlaylistManager.shared
+    @ObservedObject var telegram = TelegramManager.shared
+
+    let playlistID: UUID
+    @State private var showAddTracks = false
+    @State private var showRename = false
+    @State private var showDeleteAlert = false
+    @State private var shareURL: URL?
+    @State private var trackForOtherPlaylist: Track?
+    @State private var trackForMetadata: Track?
+
+    private var playlist: Playlist? {
+        playlistManager.playlist(withID: playlistID)
+    }
+
+    private var resolvedTracks: [Track] {
+        guard let pl = playlist else { return [] }
+        return playlistManager.tracks(for: pl, in: manager.tracks)
+    }
+
+    var body: some View {
+        let tracks = resolvedTracks
+        Group {
+            if let playlist = playlist {
+                List {
+                    // Header
+                    VStack(spacing: 14) {
+                        PlaylistArtworkView(tracks: tracks, size: 190, cornerRadius: 14)
+                            .shadow(color: Color.black.opacity(0.18), radius: 12, y: 6)
+                            .padding(.top, 8)
+
+                        VStack(spacing: 4) {
+                            Text(playlist.name)
+                                .font(.title2.weight(.bold))
+                                .multilineTextAlignment(.center)
+                            Text(russianCount(tracks.count, one: "трек", few: "трека", many: "треков"))
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+
+                        if !tracks.isEmpty {
+                            PlayShuffleButtons(
+                                onPlay: {
+                                    manager.shuffleOn = false
+                                    manager.playTrack(at: 0, in: tracks)
+                                },
+                                onShuffle: {
+                                    manager.playShuffled(in: tracks)
+                                }
+                            )
+                            .padding(.top, 4)
+                        } else {
+                            Button(action: { showAddTracks = true }) {
+                                Label("Добавить треки", systemImage: "plus")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 22)
+                                    .padding(.vertical, 11)
+                                    .background(Color.red)
+                                    .cornerRadius(12)
+                            }
+                            .padding(.top, 4)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 16, trailing: 20))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+
+                    if tracks.isEmpty {
+                        VStack(spacing: 8) {
+                            Text("В этом плейлисте пока нет треков")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 30)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    } else {
+                        ForEach(tracks) { track in
+                            TrackRow(
+                                track: track,
+                                isCurrent: manager.isCurrentTrack(track.url),
+                                isPlaying: manager.isPlaying
+                            )
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                manager.shuffleOn = false
+                                if let i = tracks.firstIndex(where: { $0.url == track.url }) {
+                                    manager.playTrack(at: i, in: tracks)
+                                }
+                            }
+                            .contextMenu {
+                                if track.isFromTelegram {
+                                    if telegram.isPermanentlyDownloaded(track.url) {
+                                        Button(role: .destructive, action: { telegram.removeDownloadedFile(for: track.url) }) {
+                                            Label("Удалить загрузку", systemImage: "trash")
+                                        }
+                                    } else {
+                                        Button(action: { telegram.downloadPermanently(track.url) }) {
+                                            Label("Скачать на устройство", systemImage: "icloud.and.arrow.down")
+                                        }
+                                    }
+                                }
+                                Button(action: { trackForOtherPlaylist = track }) {
+                                    Label("Добавить в другой плейлист", systemImage: "text.badge.plus")
+                                }
+                                Button(action: { trackForMetadata = track }) {
+                                    Label("Редактировать метаданные", systemImage: "tag")
+                                }
+                                if let shareable = telegram.existingPlayableURL(for: track.url) {
+                                    Button(action: { shareURL = shareable }) {
+                                        Label("Поделиться", systemImage: "square.and.arrow.up")
+                                    }
+                                }
+                                Button(role: .destructive, action: {
+                                    playlistManager.removeTrack(track.url, from: playlistID)
+                                }) {
+                                    Label("Убрать из плейлиста", systemImage: "minus.circle")
+                                }
+                            }
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                        }
+                        .onDelete { offsets in
+                            playlistManager.removeTracks(at: offsets, from: playlistID, visibleTracks: tracks)
+                        }
+                        .onMove { source, destination in
+                            playlistManager.moveTracks(from: source, to: destination, in: playlistID, library: manager.tracks)
+                        }
+                    }
+
+                    Color.clear
+                        .frame(height: 85)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                .listStyle(.plain)
+                .navigationTitle(playlist.name)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        HStack(spacing: 14) {
+                            if !tracks.isEmpty {
+                                EditButton()
+                                    .foregroundColor(.red)
+                            }
+                            Button(action: { showAddTracks = true }) {
+                                Image(systemName: "plus.circle.fill")
+                                    .foregroundColor(.red)
+                            }
+                            Menu {
+                                Button(action: { showAddTracks = true }) {
+                                    Label("Добавить треки", systemImage: "plus")
+                                }
+                                let tgTracks = tracks.filter { $0.isFromTelegram }
+                                if tgTracks.contains(where: { !telegram.isPermanentlyDownloaded($0.url) }) {
+                                    Button(action: { telegram.downloadAllPermanently(tracks: tgTracks) }) {
+                                        Label("Скачать все треки", systemImage: "icloud.and.arrow.down")
+                                    }
+                                }
+                                if tgTracks.contains(where: { telegram.isPermanentlyDownloaded($0.url) }) {
+                                    Button(role: .destructive, action: { telegram.removeDownloadedFiles(in: tgTracks) }) {
+                                        Label("Удалить загрузки", systemImage: "arrow.down.circle")
+                                    }
+                                }
+                                Button(action: { showRename = true }) {
+                                    Label("Переименовать", systemImage: "pencil")
+                                }
+                                Button(role: .destructive, action: { showDeleteAlert = true }) {
+                                    Label("Удалить плейлист", systemImage: "trash")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle.fill")
+                                    .foregroundColor(.red)
+                            }
+                        }
+                    }
+                }
+                .sheet(isPresented: $showAddTracks) {
+                    AddTracksToPlaylistSheet(playlistID: playlistID)
+                }
+                .sheet(isPresented: $showRename) {
+                    CreatePlaylistSheet(title: "Переименовать", initialName: playlist.name, confirmTitle: "Сохранить") { newName in
+                        playlistManager.renamePlaylist(id: playlistID, name: newName)
+                    }
+                }
+                .sheet(item: $shareURL) { url in
+                    ActivityViewController(activityItems: [url])
+                }
+                .sheet(item: $trackForOtherPlaylist) { track in
+                    AddToPlaylistSheet(track: track)
+                }
+                .sheet(item: $trackForMetadata) { track in
+                    MetadataEditorView(trackURL: track.url)
+                }
+                .alert("Удалить плейлист?", isPresented: $showDeleteAlert) {
+                    Button("Отмена", role: .cancel) {}
+                    Button("Удалить", role: .destructive) {
+                        playlistManager.deletePlaylist(id: playlistID)
+                        dismiss()
+                    }
+                } message: {
+                    Text("Треки останутся в медиатеке.")
+                }
+            } else {
+                Text("Плейлист не найден")
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+}
+
+// MARK: - Экран авторов (автоматически по метаданным)
+struct ArtistsView: View {
+    @ObservedObject var manager = MusicManager.shared
+    @State private var searchText = ""
+
+    private var filteredArtists: [ArtistGroup] {
+        let all = manager.artists
+        guard !searchText.isEmpty else { return all }
+        return all.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+    }
+
+    var body: some View {
+        ZStack {
+            Color(UIColor.systemBackground).ignoresSafeArea()
+
+            if manager.tracks.isEmpty {
+                VStack(spacing: 14) {
+                    Image(systemName: "music.mic")
+                        .font(.system(size: 60, weight: .light))
+                        .foregroundColor(.secondary)
+                    Text("Нет авторов")
+                        .font(.title3.weight(.semibold))
+                    Text("Авторы появятся автоматически из метаданных треков")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 40)
+                }
+            } else {
+                List {
+                    ForEach(filteredArtists) { artist in
+                        NavigationLink(destination: ArtistDetailView(artistID: artist.id)) {
+                            HStack(spacing: 14) {
+                                TrackArtworkView(
+                                    url: artist.tracks.first?.url,
+                                    cornerRadius: 26,
+                                    placeholderIcon: "person.fill",
+                                    placeholderSize: 20
+                                )
+                                .frame(width: 52, height: 52)
+                                .shadow(color: Color.black.opacity(0.08), radius: 2, y: 1)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(artist.name)
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                    Text(subtitle(for: artist))
+                                        .font(.system(size: 13))
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                    }
+
+                    Color.clear
+                        .frame(height: 85)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                .listStyle(.plain)
+                .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Поиск авторов")
+            }
+        }
+        .navigationTitle("Авторы")
+    }
+
+    private func subtitle(for artist: ArtistGroup) -> String {
+        let trackStr = russianCount(artist.tracks.count, one: "трек", few: "трека", many: "треков")
+        let realAlbums = artist.albums.filter { $0.id != "неизвестный альбом" }
+        if !realAlbums.isEmpty {
+            let albumStr = russianCount(realAlbums.count, one: "альбом", few: "альбома", many: "альбомов")
+            return "\(albumStr) • \(trackStr)"
+        }
+        return trackStr
+    }
+}
+
+// MARK: - Детальный экран автора
+struct ArtistDetailView: View {
+    @ObservedObject var manager = MusicManager.shared
+    @ObservedObject var telegram = TelegramManager.shared
+    let artistID: String
+
+    @State private var shareURL: URL?
+    @State private var trackForPlaylist: Track?
+    @State private var trackForMetadata: Track?
+
+    private var artist: ArtistGroup? {
+        manager.artists.first { $0.id == artistID }
+    }
+
+    var body: some View {
+        Group {
+            if let artist = artist {
+                List {
+                    VStack(spacing: 12) {
+                        TrackArtworkView(
+                            url: artist.tracks.first?.url,
+                            cornerRadius: 65,
+                            placeholderIcon: "person.fill",
+                            placeholderSize: 48
+                        )
+                        .frame(width: 130, height: 130)
+                        .shadow(color: Color.black.opacity(0.16), radius: 10, y: 5)
+                        .padding(.top, 8)
+
+                        VStack(spacing: 4) {
+                            Text(artist.name)
+                                .font(.title2.weight(.bold))
+                                .multilineTextAlignment(.center)
+                            Text(russianCount(artist.tracks.count, one: "трек", few: "трека", many: "треков"))
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+
+                        PlayShuffleButtons(
+                            onPlay: {
+                                manager.shuffleOn = false
+                                manager.playTrack(at: 0, in: artist.tracks)
+                            },
+                            onShuffle: {
+                                manager.playShuffled(in: artist.tracks)
+                            }
+                        )
+                        .padding(.top, 4)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 16, trailing: 20))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+
+                    if !artist.albums.isEmpty {
+                        Section(header: Text("Альбомы").font(.headline).foregroundColor(.primary).textCase(nil)) {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 14) {
+                                    ForEach(artist.albums) { album in
+                                        NavigationLink(destination: AlbumDetailView(albumID: album.id, filterArtistID: artist.id)) {
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                TrackArtworkView(
+                                                    url: album.tracks.first?.url,
+                                                    cornerRadius: 10,
+                                                    placeholderIcon: "square.stack",
+                                                    placeholderSize: 28
+                                                )
+                                                .frame(width: 132, height: 132)
+                                                .shadow(color: Color.black.opacity(0.12), radius: 5, y: 3)
+
+                                                Text(album.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundColor(.primary)
+                                                    .lineLimit(1)
+                                                Text(russianCount(album.tracks.count, one: "трек", few: "трека", many: "треков"))
+                                                    .font(.caption)
+                                                    .foregroundColor(.secondary)
+                                            }
+                                            .frame(width: 132, alignment: .leading)
+                                        }
+                                        .buttonStyle(PlainButtonStyle())
+                                    }
+                                }
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 6)
+                            }
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                        }
+                    }
+
+                    Section(header: Text("Треки").font(.headline).foregroundColor(.primary).textCase(nil)) {
+                        ForEach(artist.tracks) { track in
+                            TrackRow(
+                                track: track,
+                                isCurrent: manager.isCurrentTrack(track.url),
+                                isPlaying: manager.isPlaying
+                            )
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                manager.shuffleOn = false
+                                if let i = artist.tracks.firstIndex(where: { $0.url == track.url }) {
+                                    manager.playTrack(at: i, in: artist.tracks)
+                                }
+                            }
+                            .contextMenu {
+                                if track.isFromTelegram {
+                                    if telegram.isPermanentlyDownloaded(track.url) {
+                                        Button(role: .destructive, action: { telegram.removeDownloadedFile(for: track.url) }) {
+                                            Label("Удалить загрузку", systemImage: "trash")
+                                        }
+                                    } else {
+                                        Button(action: { telegram.downloadPermanently(track.url) }) {
+                                            Label("Скачать на устройство", systemImage: "icloud.and.arrow.down")
+                                        }
+                                    }
+                                }
+                                Button(action: { trackForPlaylist = track }) {
+                                    Label("Добавить в плейлист", systemImage: "text.badge.plus")
+                                }
+                                Button(action: { trackForMetadata = track }) {
+                                    Label("Редактировать метаданные", systemImage: "tag")
+                                }
+                                if let shareable = telegram.existingPlayableURL(for: track.url) {
+                                    Button(action: { shareURL = shareable }) {
+                                        Label("Поделиться", systemImage: "square.and.arrow.up")
+                                    }
+                                }
+                                if !track.isFromTelegram {
+                                    Button(role: .destructive, action: { manager.deleteTrack(track: track) }) {
+                                        Label("Удалить", systemImage: "trash")
+                                    }
+                                }
+                            }
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                        }
+                    }
+
+                    Color.clear
+                        .frame(height: 85)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                .listStyle(.plain)
+                .navigationTitle(artist.name)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        let tgTracks = artist.tracks.filter { $0.isFromTelegram }
+                        if !tgTracks.isEmpty {
+                            Menu {
+                                if tgTracks.contains(where: { !telegram.isPermanentlyDownloaded($0.url) }) {
+                                    Button(action: { telegram.downloadAllPermanently(tracks: tgTracks) }) {
+                                        Label("Скачать все треки", systemImage: "icloud.and.arrow.down")
+                                    }
+                                }
+                                if tgTracks.contains(where: { telegram.isPermanentlyDownloaded($0.url) }) {
+                                    Button(role: .destructive, action: { telegram.removeDownloadedFiles(in: tgTracks) }) {
+                                        Label("Удалить загрузки", systemImage: "trash")
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle.fill")
+                                    .foregroundColor(.red)
+                            }
+                        }
+                    }
+                }
+                .sheet(item: $shareURL) { url in
+                    ActivityViewController(activityItems: [url])
+                }
+                .sheet(item: $trackForPlaylist) { track in
+                    AddToPlaylistSheet(track: track)
+                }
+                .sheet(item: $trackForMetadata) { track in
+                    MetadataEditorView(trackURL: track.url)
+                }
+            } else {
+                Text("Автор не найден")
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+}
+
+// MARK: - Экран альбомов (автоматически по метаданным)
+struct AlbumsView: View {
+    @ObservedObject var manager = MusicManager.shared
+    @State private var searchText = ""
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 16),
+        GridItem(.flexible(), spacing: 16)
+    ]
+
+    private var filteredAlbums: [AlbumGroup] {
+        let all = manager.albums
+        guard !searchText.isEmpty else { return all }
+        return all.filter {
+            $0.title.localizedCaseInsensitiveContains(searchText) ||
+            $0.artistDisplay.localizedCaseInsensitiveContains(searchText)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            Color(UIColor.systemBackground).ignoresSafeArea()
+
+            if manager.tracks.isEmpty {
+                VStack(spacing: 14) {
+                    Image(systemName: "square.stack")
+                        .font(.system(size: 60, weight: .light))
+                        .foregroundColor(.secondary)
+                    Text("Нет альбомов")
+                        .font(.title3.weight(.semibold))
+                    Text("Альбомы появятся автоматически из метаданных треков")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 40)
+                }
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 20) {
+                        ForEach(filteredAlbums) { album in
+                            NavigationLink(destination: AlbumDetailView(albumID: album.id)) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    GeometryReader { geo in
+                                        TrackArtworkView(
+                                            url: album.tracks.first?.url,
+                                            cornerRadius: 12,
+                                            placeholderIcon: "square.stack",
+                                            placeholderSize: 36
+                                        )
+                                        .frame(width: geo.size.width, height: geo.size.width)
+                                        .shadow(color: Color.black.opacity(0.12), radius: 6, y: 3)
+                                    }
+                                    .aspectRatio(1, contentMode: .fit)
+
+                                    Text(album.title)
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                    Text(album.artistDisplay)
+                                        .font(.system(size: 13))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                    Text(russianCount(album.tracks.count, one: "трек", few: "трека", many: "треков"))
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary.opacity(0.8))
+                                }
+                            }
+                            .buttonStyle(PlainButtonStyle())
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 10)
+                    .padding(.bottom, 100)
+                }
+                .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Поиск альбомов")
+            }
+        }
+        .navigationTitle("Альбомы")
+    }
+}
+
+// MARK: - Детальный экран альбома
+struct AlbumDetailView: View {
+    @ObservedObject var manager = MusicManager.shared
+    @ObservedObject var telegram = TelegramManager.shared
+    let albumID: String
+    var filterArtistID: String? = nil
+
+    @State private var shareURL: URL?
+    @State private var trackForPlaylist: Track?
+    @State private var trackForMetadata: Track?
+
+    private var album: AlbumGroup? {
+        if let artistID = filterArtistID {
+            return manager.artists.first { $0.id == artistID }?.albums.first { $0.id == albumID }
+        }
+        return manager.albums.first { $0.id == albumID }
+    }
+
+    var body: some View {
+        Group {
+            if let album = album {
+                List {
+                    VStack(spacing: 14) {
+                        TrackArtworkView(
+                            url: album.tracks.first?.url,
+                            cornerRadius: 14,
+                            placeholderIcon: "square.stack",
+                            placeholderSize: 54
+                        )
+                        .frame(width: 190, height: 190)
+                        .shadow(color: Color.black.opacity(0.18), radius: 12, y: 6)
+                        .padding(.top, 8)
+
+                        VStack(spacing: 4) {
+                            Text(album.title)
+                                .font(.title2.weight(.bold))
+                                .multilineTextAlignment(.center)
+                            Text(album.artistDisplay)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundColor(.red)
+                            Text(russianCount(album.tracks.count, one: "трек", few: "трека", many: "треков"))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+
+                        PlayShuffleButtons(
+                            onPlay: {
+                                manager.shuffleOn = false
+                                manager.playTrack(at: 0, in: album.tracks)
+                            },
+                            onShuffle: {
+                                manager.playShuffled(in: album.tracks)
+                            }
+                        )
+                        .padding(.top, 4)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 16, trailing: 20))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+
+                    ForEach(album.tracks) { track in
+                        TrackRow(
+                            track: track,
+                            isCurrent: manager.isCurrentTrack(track.url),
+                            isPlaying: manager.isPlaying
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            manager.shuffleOn = false
+                            if let i = album.tracks.firstIndex(where: { $0.url == track.url }) {
+                                manager.playTrack(at: i, in: album.tracks)
+                            }
+                        }
+                        .contextMenu {
+                            if track.isFromTelegram {
+                                if telegram.isPermanentlyDownloaded(track.url) {
+                                    Button(role: .destructive, action: { telegram.removeDownloadedFile(for: track.url) }) {
+                                        Label("Удалить загрузку", systemImage: "trash")
+                                    }
+                                } else {
+                                    Button(action: { telegram.downloadPermanently(track.url) }) {
+                                        Label("Скачать на устройство", systemImage: "icloud.and.arrow.down")
+                                    }
+                                }
+                            }
+                            Button(action: { trackForPlaylist = track }) {
+                                Label("Добавить в плейлист", systemImage: "text.badge.plus")
+                            }
+                            Button(action: { trackForMetadata = track }) {
+                                Label("Редактировать метаданные", systemImage: "tag")
+                            }
+                            if let shareable = telegram.existingPlayableURL(for: track.url) {
+                                Button(action: { shareURL = shareable }) {
+                                    Label("Поделиться", systemImage: "square.and.arrow.up")
+                                }
+                            }
+                            if !track.isFromTelegram {
+                                Button(role: .destructive, action: { manager.deleteTrack(track: track) }) {
+                                    Label("Удалить", systemImage: "trash")
+                                }
+                            }
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                    }
+
+                    Color.clear
+                        .frame(height: 85)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                .listStyle(.plain)
+                .navigationTitle(album.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        let tgTracks = album.tracks.filter { $0.isFromTelegram }
+                        if !tgTracks.isEmpty {
+                            Menu {
+                                if tgTracks.contains(where: { !telegram.isPermanentlyDownloaded($0.url) }) {
+                                    Button(action: { telegram.downloadAllPermanently(tracks: tgTracks) }) {
+                                        Label("Скачать все треки", systemImage: "icloud.and.arrow.down")
+                                    }
+                                }
+                                if tgTracks.contains(where: { telegram.isPermanentlyDownloaded($0.url) }) {
+                                    Button(role: .destructive, action: { telegram.removeDownloadedFiles(in: tgTracks) }) {
+                                        Label("Удалить загрузки", systemImage: "trash")
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle.fill")
+                                    .foregroundColor(.red)
+                            }
+                        }
+                    }
+                }
+                .sheet(item: $shareURL) { url in
+                    ActivityViewController(activityItems: [url])
+                }
+                .sheet(item: $trackForPlaylist) { track in
+                    AddToPlaylistSheet(track: track)
+                }
+                .sheet(item: $trackForMetadata) { track in
+                    MetadataEditorView(trackURL: track.url)
+                }
+            } else {
+                Text("Альбом не найден")
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+}
+
+// MARK: - Главный экран (разветвление медиатеки)
 struct ContentView: View {
     @StateObject var manager = MusicManager.shared
+    @StateObject var playlistManager = PlaylistManager.shared
+    @StateObject var telegram = TelegramManager.shared
     @AppStorage("appTheme") private var appTheme: AppTheme = .system
     
     @State private var showFilePicker = false
     @State private var showFullPlayer = false
     @State private var showSettings = false
+    @State private var showCreatePlaylist = false
     @State private var searchText = ""
     
     @State private var shareURL: URL?
+    @State private var trackForPlaylist: Track?
+    @State private var trackForMetadata: Track?
     
     @State private var isFetchingMassLyrics = false
     @State private var processedTracksCount = 0
@@ -1919,78 +4048,328 @@ struct ContentView: View {
     @State private var foundLyricsCount = 0
     @State private var showMassFetchResult = false
 
+    private var matchingTracks: [Track] {
+        guard !searchText.isEmpty else { return [] }
+        return manager.tracks.filter {
+            $0.title.localizedCaseInsensitiveContains(searchText) ||
+            $0.artist.localizedCaseInsensitiveContains(searchText) ||
+            $0.album.localizedCaseInsensitiveContains(searchText)
+        }
+    }
+
+    private var matchingPlaylists: [Playlist] {
+        guard !searchText.isEmpty else { return [] }
+        return playlistManager.playlists.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+    }
+
+    private var matchingArtists: [ArtistGroup] {
+        guard !searchText.isEmpty else { return [] }
+        return manager.artists.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+    }
+
+    private var matchingAlbums: [AlbumGroup] {
+        guard !searchText.isEmpty else { return [] }
+        return manager.albums.filter {
+            $0.title.localizedCaseInsensitiveContains(searchText) ||
+            $0.artistDisplay.localizedCaseInsensitiveContains(searchText)
+        }
+    }
+
+    private func categoryRow(icon: String, title: String, subtitle: String) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: icon)
+                .font(.system(size: 20, weight: .medium))
+                .foregroundColor(.red)
+                .frame(width: 28)
+            Text(title)
+                .font(.system(size: 19, weight: .regular))
+                .foregroundColor(.primary)
+            Spacer()
+            Text(subtitle)
+                .font(.system(size: 15))
+                .foregroundColor(.secondary)
+        }
+        .padding(.vertical, 6)
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             NavigationView {
                 ZStack {
                     Color(UIColor.systemBackground).ignoresSafeArea()
                     
-                    if manager.tracks.isEmpty {
-                        ZStack {
-                            VStack(spacing: 16) {
-                                Image(systemName: "music.note.list")
-                                    .font(.system(size: 70, weight: .light))
-                                    .foregroundColor(.secondary)
-                                Text("Медиатека пуста")
-                                    .font(.title2.weight(.semibold))
-                                    .foregroundColor(.primary)
-                                Text("Добавьте музыку, нажав на '+'")
-                                    .font(.subheadline)
-                                    .foregroundColor(.secondary)
-                            }
-                            
-                            VStack {
+                    List {
+                        if telegram.isScanning || telegram.scanBannerMessage != nil {
+                            TelegramScanProgressBanner()
+                                .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                        }
+
+                        if telegram.isBatchDownloading {
+                            HStack(spacing: 10) {
+                                ProgressView().scaleEffect(0.85)
+                                Text("Загрузка из Telegram: \(telegram.batchCompletedCount)/\(telegram.batchTotalCount)")
+                                    .font(.caption.weight(.medium))
                                 Spacer()
-                                Text("by aswer.")
-                                    .font(.system(size: 10, weight: .regular, design: .rounded))
-                                    .foregroundColor(.secondary.opacity(0.4))
-                                    .padding(.bottom, 20)
+                                Button("Стоп") { telegram.cancelBatchDownload() }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.red)
                             }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Color.green.opacity(0.10))
+                            .cornerRadius(10)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                         }
-                    } else {
-                        List {
-                            ForEach(manager.tracks.filter { track in
-                                if searchText.isEmpty { return true }
-                                let matchTitle = track.title.localizedCaseInsensitiveContains(searchText)
-                                let matchArtist = track.artist.localizedCaseInsensitiveContains(searchText)
-                                return matchTitle || matchArtist
-                            }, id: \.self) { track in
-                                TrackRow(track: track, isCurrent: manager.audioPlayer?.url == track.url, isPlaying: manager.isPlaying)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        manager.shuffleOn = false
-                                        if let i = manager.tracks.firstIndex(of: track) { manager.playTrack(at: i, in: manager.tracks) }
+
+                        if searchText.isEmpty {
+                            // Основные разделы медиатеки
+                            Section {
+                                NavigationLink(destination: AllTracksView()) {
+                                    categoryRow(
+                                        icon: "music.note",
+                                        title: "Вся медиатека",
+                                        subtitle: "\(manager.tracks.count)"
+                                    )
+                                }
+                                NavigationLink(destination: PlaylistsView()) {
+                                    categoryRow(
+                                        icon: "music.note.list",
+                                        title: "Плейлисты",
+                                        subtitle: "\(playlistManager.playlists.count)"
+                                    )
+                                }
+                                NavigationLink(destination: ArtistsView()) {
+                                    categoryRow(
+                                        icon: "music.mic",
+                                        title: "Авторы",
+                                        subtitle: "\(manager.artists.count)"
+                                    )
+                                }
+                                NavigationLink(destination: AlbumsView()) {
+                                    categoryRow(
+                                        icon: "square.stack",
+                                        title: "Альбомы",
+                                        subtitle: "\(manager.albums.count)"
+                                    )
+                                }
+                                NavigationLink(destination: TelegramView()) {
+                                    HStack(spacing: 14) {
+                                        Image(systemName: "paperplane.fill")
+                                            .font(.system(size: 19, weight: .medium))
+                                            .foregroundColor(.blue)
+                                            .frame(width: 28)
+                                        Text("Telegram")
+                                            .font(.system(size: 19, weight: .regular))
+                                            .foregroundColor(.primary)
+                                        Spacer()
+                                        if telegram.isScanning {
+                                            ProgressView().scaleEffect(0.75)
+                                        } else if telegram.isAuthorized {
+                                            Text(telegram.selectedChats.isEmpty ? "Выбрать чаты" : "\(telegram.catalog.count)")
+                                                .font(.system(size: 15))
+                                                .foregroundColor(.secondary)
+                                        } else {
+                                            Text("Подключить")
+                                                .font(.system(size: 14))
+                                                .foregroundColor(.blue)
+                                        }
                                     }
-                                    .contextMenu {
-                                        Button(action: { shareURL = track.url }) { Label("Поделиться", systemImage: "square.and.arrow.up") }
-                                        Button(role: .destructive, action: { manager.deleteTrack(track: track) }) { Label("Удалить", systemImage: "trash") }
-                                    }
-                                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                        Button(role: .destructive) { manager.deleteTrack(track: track) } label: { Label("Удалить", systemImage: "trash") }
-                                        Button { shareURL = track.url } label: { Label("Поделиться", systemImage: "square.and.arrow.up") }.tint(.blue)
-                                    }
-                                    .listRowBackground(Color.clear)
-                                    .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
-                                    .listRowSeparator(.visible)
+                                    .padding(.vertical, 6)
+                                }
                             }
-                            .onDelete(perform: manager.deleteTrack)
-                            
-                            Color.clear
-                                .frame(height: 85)
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+
+                            // Быстрый доступ к плейлистам
+                            if !playlistManager.playlists.isEmpty {
+                                Section(header: Text("Мои плейлисты").font(.headline).foregroundColor(.primary).textCase(nil)) {
+                                    ForEach(playlistManager.playlists) { playlist in
+                                        let resolved = playlistManager.tracks(for: playlist, in: manager.tracks)
+                                        NavigationLink(destination: PlaylistDetailView(playlistID: playlist.id)) {
+                                            HStack(spacing: 14) {
+                                                PlaylistArtworkView(tracks: resolved, size: 46, cornerRadius: 8)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(playlist.name)
+                                                        .font(.system(size: 16, weight: .medium))
+                                                        .foregroundColor(.primary)
+                                                        .lineLimit(1)
+                                                    Text(russianCount(resolved.count, one: "трек", few: "трека", many: "треков"))
+                                                        .font(.system(size: 13))
+                                                        .foregroundColor(.secondary)
+                                                }
+                                            }
+                                            .padding(.vertical, 2)
+                                        }
+                                        .listRowBackground(Color.clear)
+                                        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                                    }
+                                }
+                            }
+
+                            if manager.tracks.isEmpty {
+                                VStack(spacing: 12) {
+                                    Image(systemName: "music.note.list")
+                                        .font(.system(size: 54, weight: .light))
+                                        .foregroundColor(.secondary)
+                                    Text("Медиатека пуста")
+                                        .font(.title3.weight(.semibold))
+                                        .foregroundColor(.primary)
+                                    Text("Добавьте музыку, нажав на '+'")
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 36)
                                 .listRowBackground(Color.clear)
                                 .listRowSeparator(.hidden)
-                                
-                            Text("by aswer.")
-                                .font(.system(size: 10, weight: .regular, design: .rounded))
-                                .foregroundColor(.secondary.opacity(0.4))
-                                .frame(maxWidth: .infinity, alignment: .center)
+                            }
+                        } else {
+                            // Глобальный поиск по всей медиатеке
+                            if !matchingPlaylists.isEmpty {
+                                Section(header: Text("Плейлисты").font(.headline).foregroundColor(.primary).textCase(nil)) {
+                                    ForEach(matchingPlaylists) { playlist in
+                                        let resolved = playlistManager.tracks(for: playlist, in: manager.tracks)
+                                        NavigationLink(destination: PlaylistDetailView(playlistID: playlist.id)) {
+                                            HStack(spacing: 14) {
+                                                PlaylistArtworkView(tracks: resolved, size: 44, cornerRadius: 8)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(playlist.name).lineLimit(1)
+                                                    Text(russianCount(resolved.count, one: "трек", few: "трека", many: "треков"))
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                }
+                                            }
+                                        }
+                                        .listRowBackground(Color.clear)
+                                        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                                    }
+                                }
+                            }
+
+                            if !matchingArtists.isEmpty {
+                                Section(header: Text("Авторы").font(.headline).foregroundColor(.primary).textCase(nil)) {
+                                    ForEach(matchingArtists) { artist in
+                                        NavigationLink(destination: ArtistDetailView(artistID: artist.id)) {
+                                            HStack(spacing: 14) {
+                                                TrackArtworkView(url: artist.tracks.first?.url, cornerRadius: 22, placeholderIcon: "person.fill", placeholderSize: 18)
+                                                    .frame(width: 44, height: 44)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(artist.name).lineLimit(1)
+                                                    Text(russianCount(artist.tracks.count, one: "трек", few: "трека", many: "треков"))
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                }
+                                            }
+                                        }
+                                        .listRowBackground(Color.clear)
+                                        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                                    }
+                                }
+                            }
+
+                            if !matchingAlbums.isEmpty {
+                                Section(header: Text("Альбомы").font(.headline).foregroundColor(.primary).textCase(nil)) {
+                                    ForEach(matchingAlbums) { album in
+                                        NavigationLink(destination: AlbumDetailView(albumID: album.id)) {
+                                            HStack(spacing: 14) {
+                                                TrackArtworkView(url: album.tracks.first?.url, cornerRadius: 8, placeholderIcon: "square.stack", placeholderSize: 18)
+                                                    .frame(width: 44, height: 44)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(album.title).lineLimit(1)
+                                                    Text(album.artistDisplay)
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                        }
+                                        .listRowBackground(Color.clear)
+                                        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                                    }
+                                }
+                            }
+
+                            if !matchingTracks.isEmpty {
+                                Section(header: Text("Треки").font(.headline).foregroundColor(.primary).textCase(nil)) {
+                                    ForEach(matchingTracks) { track in
+                                        TrackRow(track: track, isCurrent: manager.isCurrentTrack(track.url), isPlaying: manager.isPlaying)
+                                            .contentShape(Rectangle())
+                                            .onTapGesture {
+                                                manager.shuffleOn = false
+                                                if let i = manager.tracks.firstIndex(where: { $0.url == track.url }) {
+                                                    manager.playTrack(at: i, in: manager.tracks)
+                                                }
+                                            }
+                                            .contextMenu {
+                                                if track.isFromTelegram {
+                                                    if telegram.isPermanentlyDownloaded(track.url) {
+                                                        Button(role: .destructive, action: { telegram.removeDownloadedFile(for: track.url) }) {
+                                                            Label("Удалить загрузку", systemImage: "trash")
+                                                        }
+                                                    } else {
+                                                        Button(action: { telegram.downloadPermanently(track.url) }) {
+                                                            Label("Скачать на устройство", systemImage: "icloud.and.arrow.down")
+                                                        }
+                                                    }
+                                                }
+                                                Button(action: { trackForPlaylist = track }) {
+                                                    Label("Добавить в плейлист", systemImage: "text.badge.plus")
+                                                }
+                                                Button(action: { trackForMetadata = track }) {
+                                                    Label("Редактировать метаданные", systemImage: "tag")
+                                                }
+                                                if let shareable = telegram.existingPlayableURL(for: track.url) {
+                                                    Button(action: { shareURL = shareable }) {
+                                                        Label("Поделиться", systemImage: "square.and.arrow.up")
+                                                    }
+                                                }
+                                                if !track.isFromTelegram {
+                                                    Button(role: .destructive, action: { manager.deleteTrack(track: track) }) {
+                                                        Label("Удалить", systemImage: "trash")
+                                                    }
+                                                }
+                                            }
+                                            .listRowBackground(Color.clear)
+                                            .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                                    }
+                                }
+                            }
+
+                            if matchingTracks.isEmpty && matchingPlaylists.isEmpty && matchingArtists.isEmpty && matchingAlbums.isEmpty {
+                                VStack(spacing: 10) {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(.system(size: 40, weight: .light))
+                                        .foregroundColor(.secondary)
+                                    Text("Ничего не найдено")
+                                        .font(.headline)
+                                        .foregroundColor(.secondary)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 40)
                                 .listRowBackground(Color.clear)
                                 .listRowSeparator(.hidden)
-                                .padding(.bottom, 20)
+                            }
                         }
-                        .listStyle(.plain)
-                        .disabled(isFetchingMassLyrics)
+
+                        Color.clear
+                            .frame(height: 85)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+
+                        Text("by aswer.")
+                            .font(.system(size: 10, weight: .regular, design: .rounded))
+                            .foregroundColor(.secondary.opacity(0.4))
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .padding(.bottom, 20)
                     }
+                    .listStyle(.plain)
+                    .disabled(isFetchingMassLyrics)
                     
                     if isFetchingMassLyrics {
                         ZStack {
@@ -2020,7 +4399,7 @@ struct ContentView: View {
                     }
                 }
                 .navigationTitle("Медиатека")
-                .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always))
+                .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Поиск по медиатеке")
                 .toolbar {
                     ToolbarItem(placement: .navigationBarTrailing) {
                         HStack(spacing: 16) {
@@ -2031,6 +4410,15 @@ struct ContentView: View {
                             }
                             
                             Menu {
+                                Button(action: { showCreatePlaylist = true }) {
+                                    Label("Создать плейлист", systemImage: "music.note.list")
+                                }
+                                if telegram.isAuthorized && !telegram.selectedChats.isEmpty {
+                                    Button(action: { telegram.startScanSelectedChats() }) {
+                                        Label("Сканировать Telegram", systemImage: "arrow.triangle.2.circlepath")
+                                    }
+                                    .disabled(telegram.isScanning)
+                                }
                                 Button(action: fetchLyricsForAll) {
                                     Label("Найти тексты для всех", systemImage: "text.magnifyingglass")
                                 }
@@ -2062,8 +4450,19 @@ struct ContentView: View {
         .preferredColorScheme(appTheme.colorScheme)
         .fullScreenCover(isPresented: $showFullPlayer) { FullPlayerView() }
         .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(isPresented: $showCreatePlaylist) {
+            CreatePlaylistSheet { name in
+                playlistManager.createPlaylist(name: name)
+            }
+        }
         .sheet(item: $shareURL) { url in
             ActivityViewController(activityItems: [url])
+        }
+        .sheet(item: $trackForPlaylist) { track in
+            AddToPlaylistSheet(track: track)
+        }
+        .sheet(item: $trackForMetadata) { track in
+            MetadataEditorView(trackURL: track.url)
         }
         .fileImporter(
             isPresented: $showFilePicker,
@@ -2141,10 +4540,13 @@ struct SettingsView: View {
     @AppStorage("lyricsFontSize") private var lyricsFontSize: Double = 34.0
     
     @AppStorage("useSimpleBackground") private var useSimpleBackground: Bool = false
+    @AppStorage("reactiveBackgroundEnabled") private var reactiveBackgroundEnabled: Bool = true
+    @AppStorage(TelegramManager.autoDownloadPermanentKey) private var tgAutoDownloadPermanent: Bool = false
     
     @Environment(\.dismiss) var dismiss
     @State private var showingClearAlert = false
     @ObservedObject var manager = MusicManager.shared
+    @ObservedObject var telegram = TelegramManager.shared
 
     var body: some View {
         NavigationView {
@@ -2160,7 +4562,37 @@ struct SettingsView: View {
                     Toggle(isOn: $useSimpleBackground) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Упрощенный фон плеера")
-                            Text("Отключает тяжелую анимацию и показывает статичную размытую обложку")
+                            Text("Отключает реактивную подсветку под бит и показывает статичную размытую обложку")
+                                .font(.caption)
+                                .foregroundColor(.gray)
+                        }
+                    }
+                    
+                    Toggle(isOn: $reactiveBackgroundEnabled) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Реактивный фон под бит")
+                            Text("Подсвечивает обложку и затемняет фон в такт музыке; на паузе возвращает фон к обычному")
+                                .font(.caption)
+                                .foregroundColor(.gray)
+                        }
+                    }
+                    .disabled(useSimpleBackground)
+                }
+                
+                Section(header: Text("Telegram")) {
+                    NavigationLink(destination: TelegramView()) {
+                        HStack {
+                            Label("Аккаунт и чаты Telegram", systemImage: "paperplane.fill")
+                                .foregroundColor(.blue)
+                            Spacer()
+                            Text(telegram.isAuthorized ? "\(telegram.catalog.count) тр." : "Выкл.")
+                                .foregroundColor(.gray)
+                        }
+                    }
+                    Toggle(isOn: $tgAutoDownloadPermanent) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Автоматически скачивать навсегда")
+                            Text("Выкл: временный кэш (±2 трека в фоне, до 10 треков). Вкл: сохранять проигранные треки навсегда")
                                 .font(.caption)
                                 .foregroundColor(.gray)
                         }
@@ -2253,7 +4685,7 @@ struct SettingsView: View {
 // MARK: - Извлечение доминирующих цветов из обложки
 extension UIImage {
     func extractGradientColors() -> [Color] {
-        let side = 16
+        let side = 24
         var raw = [UInt8](repeating: 0, count: side * side * 4)
         guard let ctx = CGContext(
             data: &raw,
@@ -2263,99 +4695,390 @@ extension UIImage {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ), let cgImg = self.cgImage else {
-            return [Color(red: 0.1, green: 0.1, blue: 0.2), Color(red: 0.2, green: 0.1, blue: 0.3)]
+            return [Color(red: 0.34, green: 0.22, blue: 0.46), Color(red: 0.23, green: 0.14, blue: 0.32)]
         }
         ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: side, height: side))
 
-        let pts: [(Int,Int)] = [
-            (1,1), (14,1), (7,7), (1,14), (14,14), (7,1), (7,14)
+        // Группируем пиксели по оттенку (12 корзин по 30°), отдавая предпочтение насыщенным и читаемым тонам
+        let binCount = 12
+        var binWeight = [CGFloat](repeating: 0, count: binCount)
+        var binR = [CGFloat](repeating: 0, count: binCount)
+        var binG = [CGFloat](repeating: 0, count: binCount)
+        var binB = [CGFloat](repeating: 0, count: binCount)
+        var totalLum: CGFloat = 0
+        var totalCount: CGFloat = 0
+
+        for i in 0..<(side * side) {
+            let off = i * 4
+            let a = CGFloat(raw[off + 3]) / 255.0
+            guard a > 0.5 else { continue }
+            let r = CGFloat(raw[off]) / 255.0
+            let g = CGFloat(raw[off + 1]) / 255.0
+            let b = CGFloat(raw[off + 2]) / 255.0
+
+            var h: CGFloat = 0, s: CGFloat = 0, br: CGFloat = 0, al: CGFloat = 0
+            UIColor(red: r, green: g, blue: b, alpha: 1).getHue(&h, saturation: &s, brightness: &br, alpha: &al)
+
+            totalLum += br
+            totalCount += 1
+
+            // Игнорируем почти чёрные и почти белые пиксели при выборе цветового акцента
+            guard br > 0.12 && br < 0.96 && s > 0.10 else { continue }
+            let bin = min(binCount - 1, max(0, Int(h * CGFloat(binCount))))
+            let brScore = 1.0 - abs(br - 0.55)
+            let weight = (s * s) * (0.4 + 0.6 * brScore)
+            binWeight[bin] += weight
+            binR[bin] += r * weight
+            binG[bin] += g * weight
+            binB[bin] += b * weight
+        }
+
+        let rankedBins = (0..<binCount)
+            .filter { binWeight[$0] > 0 }
+            .sorted { binWeight[$0] > binWeight[$1] }
+
+        if let primaryBin = rankedBins.first {
+            let makeColor: (Int) -> Color = { idx in
+                let w = max(binWeight[idx], 0.0001)
+                var h: CGFloat = 0, s: CGFloat = 0, br: CGFloat = 0, a: CGFloat = 0
+                UIColor(red: binR[idx] / w, green: binG[idx] / w, blue: binB[idx] / w, alpha: 1)
+                    .getHue(&h, saturation: &s, brightness: &br, alpha: &a)
+                return Color(UIColor(
+                    hue: h,
+                    saturation: min(max(s * 1.15, 0.34), 0.78),
+                    brightness: min(max(br, 0.32), 0.68),
+                    alpha: 1
+                ))
+            }
+
+            let primary = makeColor(primaryBin)
+            var result: [Color] = [primary]
+
+            // Добавляем вторичный акцент (отличающийся по оттенку) если он достаточно заметен
+            if let secondaryBin = rankedBins.dropFirst().first(where: {
+                let d = abs($0 - primaryBin)
+                return min(d, binCount - d) >= 2 && binWeight[$0] > binWeight[primaryBin] * 0.22
+            }) {
+                result.append(makeColor(secondaryBin))
+            } else {
+                var h: CGFloat = 0, s: CGFloat = 0, br: CGFloat = 0, a: CGFloat = 0
+                UIColor(primary).getHue(&h, saturation: &s, brightness: &br, alpha: &a)
+                let shiftedHue = (h + 0.05).truncatingRemainder(dividingBy: 1.0)
+                result.append(Color(UIColor(hue: shiftedHue, saturation: s * 0.9, brightness: max(br * 0.75, 0.20), alpha: 1)))
+            }
+            return result
+        }
+
+        // Монохромная обложка — нейтральный глубокий графит
+        let avgBr = totalCount > 0 ? totalLum / totalCount : 0.35
+        let clamped = min(max(avgBr, 0.28), 0.50)
+        return [
+            Color(UIColor(hue: 0.65, saturation: 0.08, brightness: clamped, alpha: 1)),
+            Color(UIColor(hue: 0.65, saturation: 0.06, brightness: clamped * 0.72, alpha: 1))
         ]
-        return pts.map { (x, y) in
-            let off = (y * side + x) * 4
-            let r = CGFloat(raw[off])   / 255
-            let g = CGFloat(raw[off+1]) / 255
-            let b = CGFloat(raw[off+2]) / 255
-            var h: CGFloat = 0, s: CGFloat = 0, br: CGFloat = 0, a: CGFloat = 0
-            UIColor(red: r, green: g, blue: b, alpha: 1)
-                .getHue(&h, saturation: &s, brightness: &br, alpha: &a)
-            return Color(UIColor(
-                hue: h,
-                saturation: min(s * 1.5, 1.0),
-                brightness: max(min(br, 0.7), 0.25),
-                alpha: 1
-            ))
+    }
+}
+
+// MARK: - Драйвер плавной пульсации под бит (60/120 Гц, изолирован от основного списка)
+final class AudioPulseDriver: ObservableObject {
+    @Published private(set) var level: Double = 0
+    @Published private(set) var ambient: Double = 0
+    @Published private(set) var dimFactor: Double = 0
+
+    private var displayLink: CADisplayLink?
+    private var lastTimestamp: CFTimeInterval = 0
+    private var isActive = false
+
+    private final class DisplayLinkProxy: NSObject {
+        weak var owner: AudioPulseDriver?
+        init(_ owner: AudioPulseDriver) { self.owner = owner }
+        @objc func tick(_ link: CADisplayLink) {
+            owner?.step(timestamp: link.timestamp)
+        }
+    }
+
+    func start() {
+        guard !isActive else { return }
+        isActive = true
+        lastTimestamp = 0
+        let proxy = DisplayLinkProxy(self)
+        let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    func stop() {
+        isActive = false
+        displayLink?.invalidate()
+        displayLink = nil
+        lastTimestamp = 0
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func step(timestamp: CFTimeInterval) {
+        let dt: Double
+        if lastTimestamp == 0 {
+            dt = 1.0 / 60.0
+        } else {
+            dt = min(max(timestamp - lastTimestamp, 0.001), 0.1)
+        }
+        lastTimestamp = timestamp
+
+        let manager = MusicManager.shared
+        let raw = manager.currentAudioLevels()
+        let targetFast = Double(min(max(raw.bass, 0), 1))
+        let targetSlow = Double(min(max(raw.overall * 0.65 + raw.bass * 0.35, 0), 1))
+        let targetDim = manager.isPlaying ? 1.0 : 0.0
+
+        // Быстрая атака (~32 мс) и мягкий спад (~190 мс) — повторяет характер свечения из референса
+        let fastRate = targetFast > level ? 0.032 : 0.19
+        let slowRate = targetSlow > ambient ? 0.085 : 0.46
+        // Плавное затемнение при запуске трека (~0.16 с константа) и возврат к стоку на паузе (~0.24 с)
+        let dimRate = targetDim > dimFactor ? 0.16 : 0.24
+
+        let newFast = level + (targetFast - level) * (1.0 - exp(-dt / fastRate))
+        let newSlow = ambient + (targetSlow - ambient) * (1.0 - exp(-dt / slowRate))
+        let newDim = dimFactor + (targetDim - dimFactor) * (1.0 - exp(-dt / dimRate))
+
+        let clampedFast = (newFast < 0.001 && targetFast == 0) ? 0 : newFast
+        let clampedSlow = (newSlow < 0.001 && targetSlow == 0) ? 0 : newSlow
+        let clampedDim = abs(targetDim - newDim) < 0.002 ? targetDim : newDim
+
+        if clampedFast != level || clampedSlow != ambient || clampedDim != dimFactor {
+            level = clampedFast
+            ambient = clampedSlow
+            dimFactor = clampedDim
         }
     }
 }
 
-// MARK: - Анимированный градиентный фон в стиле Apple Music
-struct AppleMusicGradientBackground: View {
+// MARK: - Анимированный радиальный фон с реакцией на музыку
+struct BeatReactiveGradientBackground: View {
     let colors: [Color]
+    let level: Double      // быстрый отклик на бит (0...1)
+    let ambient: Double    // мягкое дыхание всего экрана (0...1)
+    let dimAmount: Double  // затемнение фона во время воспроизведения (0 = сток, 1 = затемнён)
+    let center: UnitPoint  // точка свечения (центр обложки)
+    let artworkRadius: CGFloat
 
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
-            AnimatedBlobCanvas(
-                colors: colors,
-                time: timeline.date.timeIntervalSinceReferenceDate
-            )
-        }
-        .ignoresSafeArea()
+    private struct Palette {
+        let baseTop: Color
+        let baseBottom: Color
+        let wash: Color
+        let glowOuter: Color
+        let glowMid: Color
+        let glowCore: Color
+        let secondaryAccent: Color
     }
-}
 
-private struct AnimatedBlobCanvas: View {
-    let colors: [Color]
-    let time: Double
+    private func buildPalette() -> Palette {
+        let primary = colors.first ?? Color(red: 0.34, green: 0.22, blue: 0.46)
+        let secondary = colors.count > 1 ? colors[1] : primary
 
-    private let configs: [(Double, Double, Double, Double, Double)] = [
-        (0.41, 0.29, 0.00, 0.00, 1.15),
-        (0.57, 0.38, 2.09, 1.57, 1.00),
-        (0.33, 0.63, 4.19, 0.79, 1.25),
-        (0.69, 0.44, 1.05, 3.14, 0.90),
-        (0.48, 0.71, 3.14, 2.36, 1.05),
-        (0.62, 0.52, 5.24, 4.71, 0.95),
-        (0.36, 0.59, 2.62, 1.05, 1.10),
-    ]
+        var h: CGFloat = 0, s: CGFloat = 0, br: CGFloat = 0, a: CGFloat = 0
+        UIColor(primary).getHue(&h, saturation: &s, brightness: &br, alpha: &a)
+
+        var h2: CGFloat = 0, s2: CGFloat = 0, br2: CGFloat = 0, a2: CGFloat = 0
+        UIColor(secondary).getHue(&h2, saturation: &s2, brightness: &br2, alpha: &a2)
+
+        let isMono = s < 0.12
+        let baseSat = isMono ? min(s, 0.08) : min(max(s, 0.42), 0.62)
+        let fast = CGFloat(level)
+        let slow = CGFloat(ambient)
+        let dim = CGFloat(dimAmount)
+
+        // На паузе (dim=0) — стоковый фон; при воспроизведении (dim=1) — заметно глубже для контраста пульсации
+        let baseTop = Color(UIColor(
+            hue: h,
+            saturation: baseSat * 0.95,
+            brightness: min(0.36 * (1.0 - 0.42 * dim) + slow * 0.06, 0.46),
+            alpha: 1
+        ))
+        let baseBottom = Color(UIColor(
+            hue: h,
+            saturation: min(baseSat * 1.08, 0.68),
+            brightness: min(0.31 * (1.0 - 0.46 * dim) + slow * 0.05, 0.44),
+            alpha: 1
+        ))
+
+        // Общее атмосферное свечение, охватывающее весь экран
+        let wash = Color(UIColor(
+            hue: h,
+            saturation: isMono ? baseSat : max(baseSat * 0.96, 0.38),
+            brightness: min(0.42 + slow * 0.16, 0.60),
+            alpha: 1
+        ))
+
+        // Основной радиальный свет за обложкой (яркий контрастный импульс поверх затемнённого фона)
+        let glowOuter = Color(UIColor(
+            hue: h,
+            saturation: isMono ? baseSat : max(baseSat * 0.94, 0.36),
+            brightness: min(0.45 + fast * 0.20, 0.68),
+            alpha: 1
+        ))
+        let glowMid = Color(UIColor(
+            hue: h,
+            saturation: isMono ? baseSat * 0.85 : max(baseSat * 0.86, 0.32),
+            brightness: min(0.50 + fast * 0.22, 0.74),
+            alpha: 1
+        ))
+        let glowCore = Color(UIColor(
+            hue: h,
+            saturation: isMono ? baseSat * 0.62 : max(baseSat * 0.74, 0.24),
+            brightness: min(0.55 + fast * 0.25, 0.82),
+            alpha: 1
+        ))
+
+        let secondaryAccent = Color(UIColor(
+            hue: h2,
+            saturation: isMono ? baseSat : min(max(s2, 0.34), 0.60),
+            brightness: min(0.38 * (1.0 - 0.35 * dim) + slow * 0.10, 0.54),
+            alpha: 1
+        ))
+
+        return Palette(
+            baseTop: baseTop,
+            baseBottom: baseBottom,
+            wash: wash,
+            glowOuter: glowOuter,
+            glowMid: glowMid,
+            glowCore: glowCore,
+            secondaryAccent: secondaryAccent
+        )
+    }
 
     var body: some View {
+        let p = buildPalette()
+
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
-            let base = max(w, h) * 0.50
+            let maxDim = max(w, h)
+            let centerPoint = CGPoint(x: center.x * w, y: center.y * h)
 
             ZStack {
-                Color.black.opacity(0.4)
+                // 1. Базовый вертикальный градиент
+                LinearGradient(
+                    colors: [p.baseTop, p.baseBottom],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
 
-                colors.first.map { $0.opacity(0.80) }
+                // 2. Мягкий вторичный акцент в нижней части для глубины
+                RadialGradient(
+                    stops: [
+                        .init(color: p.secondaryAccent.opacity(0.08 + ambient * 0.12), location: 0.0),
+                        .init(color: p.secondaryAccent.opacity(0.0), location: 1.0)
+                    ],
+                    center: UnitPoint(x: 0.85, y: 0.88),
+                    startRadius: 0,
+                    endRadius: maxDim * 0.72
+                )
 
-                ForEach(0..<min(configs.count, max(colors.count, 1)), id: \.self) { i in
-                    let cfg = configs[i]
-                    let color = colors[i % colors.count]
-                    let xPos = w * 0.5 + w * 0.55 * CGFloat(sin(time * cfg.0 + cfg.2))
-                    let yPos = h * 0.5 + h * 0.58 * CGFloat(sin(time * cfg.1 + cfg.3))
-                    let r = base * CGFloat(cfg.4)
-
+                // 3. Деликатное затемнение периферии во время воспроизведения (отступает вокруг обложки)
+                if dimAmount > 0.001 {
                     RadialGradient(
-                        colors: [color, color.opacity(0.0)],
-                        center: .center,
-                        startRadius: 0,
-                        endRadius: r
+                        stops: [
+                            .init(color: Color.black.opacity(dimAmount * 0.10), location: 0.0),
+                            .init(color: Color.black.opacity(dimAmount * 0.22), location: 0.48),
+                            .init(color: Color.black.opacity(dimAmount * 0.34), location: 1.0)
+                        ],
+                        center: center,
+                        startRadius: artworkRadius * 0.3,
+                        endRadius: maxDim * 0.78
                     )
-                    .frame(width: r * 2, height: r * 2)
-                    .position(x: xPos, y: yPos)
-                    .blendMode(.screen)
                 }
+
+                // 4. Широкое атмосферное свечение от центра обложки на весь экран
+                RadialGradient(
+                    stops: [
+                        .init(color: p.wash.opacity(0.10 + ambient * 0.22), location: 0.0),
+                        .init(color: p.wash.opacity(0.07 + ambient * 0.16), location: 0.42),
+                        .init(color: p.wash.opacity(0.02 + ambient * 0.07), location: 0.78),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: center,
+                    startRadius: 0,
+                    endRadius: maxDim * (0.80 + CGFloat(ambient) * 0.22)
+                )
+
+                // 5. Основной пульсирующий ореол под бит
+                RadialGradient(
+                    stops: [
+                        .init(color: p.glowMid.opacity(0.06 + level * 0.34), location: 0.0),
+                        .init(color: p.glowOuter.opacity(0.05 + level * 0.26), location: 0.32),
+                        .init(color: p.glowOuter.opacity(0.02 + level * 0.14), location: 0.60),
+                        .init(color: p.glowOuter.opacity(0.01 + level * 0.05), location: 0.84),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: center,
+                    startRadius: artworkRadius * 0.20,
+                    endRadius: maxDim * (0.42 + CGFloat(level) * 0.26)
+                )
+
+                // 6. Яркое внутреннее сияние прямо за краем обложки
+                RadialGradient(
+                    stops: [
+                        .init(color: p.glowCore.opacity(0.06 + level * 0.46), location: 0.0),
+                        .init(color: p.glowMid.opacity(0.05 + level * 0.30), location: 0.46),
+                        .init(color: p.glowOuter.opacity(0.02 + level * 0.12), location: 0.76),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: center,
+                    startRadius: 0,
+                    endRadius: max(artworkRadius * (1.58 + CGFloat(level) * 0.50), w * 0.48)
+                )
+
+                // 7. Тонкая подсветка-кольцо сразу по периметру обложки (имитирует световой импульс)
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            stops: [
+                                .init(color: p.glowCore.opacity(0.0), location: 0.42),
+                                .init(color: p.glowCore.opacity(level * (0.16 + dimAmount * 0.08)), location: 0.66),
+                                .init(color: p.glowMid.opacity(0.0), location: 1.0)
+                            ],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: max(artworkRadius * (1.42 + CGFloat(level) * 0.28), 120)
+                        )
+                    )
+                    .frame(
+                        width: max(artworkRadius * (2.84 + CGFloat(level) * 0.56), 240),
+                        height: max(artworkRadius * (2.84 + CGFloat(level) * 0.56), 240)
+                    )
+                    .position(centerPoint)
+
+                // 8. Деликатное затемнение снизу для высокой читаемости элементов управления
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .clear, location: 0.48),
+                        .init(color: Color.black.opacity(0.08), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
             }
-            .blur(radius: 60)
+            .clipped()
         }
-        .clipped()
         .ignoresSafeArea()
+    }
+}
+
+private struct ArtworkFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero { value = next }
     }
 }
 
 
 // MARK: - Полноэкранный плеер
-
 struct NativePlaybackSlider: View {
     @Binding var value: Double
     var range: ClosedRange<Double> = 0...1
@@ -2439,16 +5162,21 @@ struct FullPlayerView: View {
     @AppStorage("autoImmersiveLyricsEnabled") private var autoImmersiveLyricsEnabled: Bool = true
     @AppStorage("autoImmersiveLyricsTimeout") private var autoImmersiveLyricsTimeout: Double = 3.0
     @AppStorage("useSimpleBackground") private var useSimpleBackground: Bool = false
+    @AppStorage("reactiveBackgroundEnabled") private var reactiveBackgroundEnabled: Bool = true
     
     @ObservedObject var manager = MusicManager.shared
     @ObservedObject var lyricsManager = LyricsManager.shared
     @ObservedObject var playbackTime = PlaybackTime.shared
+    @ObservedObject var telegram = TelegramManager.shared
+    @StateObject private var pulseDriver = AudioPulseDriver()
     
     @State private var showFileInfo = false
     @State private var showShareSheet = false
     @State private var showLyrics = false
     @State private var showLyricsEditor = false
     @State private var showMetadataEditor = false
+    @State private var showAddToPlaylist = false
+    @State private var artworkFrame: CGRect = .zero
     
     @State private var isImmersiveLyrics = false
     @State private var idleTask: DispatchWorkItem? = nil
@@ -2522,12 +5250,35 @@ struct FullPlayerView: View {
                         }
                     }
                     .ignoresSafeArea()
+                    BlurView(style: .systemUltraThinMaterialDark).opacity(0.40).ignoresSafeArea()
                 } else {
-                    AppleMusicGradientBackground(colors: manager.gradientColors)
-                        .animation(.easeInOut(duration: 1.5), value: manager.currentTrackIndex)
+                    let glowCenter: UnitPoint = {
+                        if artworkFrame != .zero && geo.size.width > 0 && geo.size.height > 0 {
+                            return UnitPoint(
+                                x: min(max(artworkFrame.midX / geo.size.width, 0.2), 0.8),
+                                y: min(max(artworkFrame.midY / geo.size.height, 0.15), 0.75)
+                            )
+                        }
+                        return UnitPoint(x: 0.5, y: isImmersiveLyrics ? 0.45 : (isSmall ? 0.28 : 0.30))
+                    }()
+                    let glowArtworkRadius: CGFloat = {
+                        if artworkFrame != .zero {
+                            return max(artworkFrame.width, artworkFrame.height) * 0.5
+                        }
+                        return (isSmall ? geo.size.width * 0.7 : geo.size.width * 0.85) * 0.5
+                    }()
+                    
+                    let isReactiveActive = !useSimpleBackground && reactiveBackgroundEnabled
+                    BeatReactiveGradientBackground(
+                        colors: manager.gradientColors,
+                        level: isReactiveActive ? pulseDriver.level : 0.0,
+                        ambient: isReactiveActive ? pulseDriver.ambient : 0.0,
+                        dimAmount: isReactiveActive ? pulseDriver.dimFactor : 0.0,
+                        center: glowCenter,
+                        artworkRadius: glowArtworkRadius
+                    )
+                    .animation(.easeInOut(duration: 1.0), value: manager.currentTrackIndex)
                 }
-                
-                BlurView(style: .systemUltraThinMaterialDark).opacity(0.40).ignoresSafeArea()
                 
                 VStack(spacing: 0) {
                     // Grabber
@@ -2576,25 +5327,44 @@ struct FullPlayerView: View {
                             }
                             .transition(.opacity)
                         } else {
+                            let shouldBlurArtwork = manager.isLoadingTrack || manager.isArtworkLowRes
                             ZStack {
                                 RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.1))
                                 if let image = manager.currentArtwork {
                                     Image(uiImage: image)
                                         .resizable()
                                         .aspectRatio(contentMode: .fill)
+                                        .scaleEffect(shouldBlurArtwork ? 1.07 : 1.0)
+                                        .blur(radius: shouldBlurArtwork ? 26 : 0)
+                                        .animation(.easeOut(duration: 0.45), value: shouldBlurArtwork)
                                 } else {
                                     Image(systemName: "music.note")
                                         .font(.system(size: isSmall ? 60 : 100))
                                         .foregroundColor(.white.opacity(0.5))
                                 }
+                                if manager.isLoadingTrack {
+                                    ProgressView()
+                                        .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                                        .scaleEffect(1.5)
+                                        .padding(18)
+                                        .background(Color.black.opacity(0.35))
+                                        .clipShape(Circle())
+                                        .transition(.opacity)
+                                }
                             }
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .shadow(
-                                color: manager.gradientColors.first?.opacity(0.6) ?? Color.black.opacity(0.4),
-                                radius: manager.isPlaying ? 30 : 15,
+                                color: manager.gradientColors.first?.opacity(
+                                    (useSimpleBackground || !reactiveBackgroundEnabled) ? 0.6 : (0.38 + pulseDriver.level * 0.42)
+                                ) ?? Color.black.opacity(0.4),
+                                radius: (useSimpleBackground || !reactiveBackgroundEnabled)
+                                    ? (manager.isPlaying ? 30 : 15)
+                                    : (16 + CGFloat(pulseDriver.level) * 24),
                                 x: 0,
-                                y: manager.isPlaying ? 20 : 8
+                                y: manager.isPlaying ? 18 : 8
                             )
+                            // Мгновенный отклик масштаба обложки на удар баса (как пульсация аватара в референсе ~4.5%)
+                            .scaleEffect((useSimpleBackground || !reactiveBackgroundEnabled) ? 1.0 : (1.0 + CGFloat(pulseDriver.level) * 0.045))
                             .scaleEffect(manager.isPlaying ? 1.0 : 0.85)
                             .animation(.spring(response: 0.6, dampingFraction: 0.65), value: manager.isPlaying)
                             .transition(.opacity)
@@ -2603,6 +5373,14 @@ struct FullPlayerView: View {
                     .frame(
                         maxWidth: isImmersiveLyrics ? .infinity : (isSmall ? geo.size.width * 0.7 : geo.size.width * 0.85),
                         maxHeight: isImmersiveLyrics ? .infinity : (isSmall ? geo.size.width * 0.7 : geo.size.width * 0.85)
+                    )
+                    .background(
+                        GeometryReader { artGeo in
+                            Color.clear.preference(
+                                key: ArtworkFramePreferenceKey.self,
+                                value: artGeo.frame(in: .named("fullPlayerRoot"))
+                            )
+                        }
                     )
                     .animation(.spring(response: 0.55, dampingFraction: 0.82), value: isImmersiveLyrics)
                     .cornerRadius(isImmersiveLyrics ? 0 : 12)
@@ -2637,7 +5415,7 @@ struct FullPlayerView: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     } else {
                         VStack(spacing: 0) {
-                            Spacer(minLength: isSmall ? 15 : 35)
+                            Spacer(minLength: isSmall ? 10 : 30)
                             
                             // Info & More Button
                             HStack(alignment: .center) {
@@ -2655,11 +5433,62 @@ struct FullPlayerView: View {
                                 }
                                 Spacer()
                                 
-                                Menu {
-                                    Button(action: { showFileInfo = true }) { Label("Свойства файла", systemImage: "info.circle") }
+                                if let track = manager.currentTrack, track.isFromTelegram {
+                                    let dlState = telegram.state(for: track.url)
                                     Button(action: {
-                                        if manager.currentTrack != nil { showShareSheet = true }
-                                    }) { Label("Поделиться", systemImage: "square.and.arrow.up") }
+                                        if telegram.isPermanentlyDownloaded(track.url) {
+                                            telegram.removeDownloadedFile(for: track.url)
+                                        } else {
+                                            telegram.downloadPermanently(track.url)
+                                        }
+                                    }) {
+                                        switch dlState {
+                                        case .notDownloaded:
+                                            Image(systemName: "icloud.and.arrow.down")
+                                                .font(.system(size: 20))
+                                                .foregroundColor(.white.opacity(0.8))
+                                        case .tempCached:
+                                            Image(systemName: "arrow.down.circle")
+                                                .font(.system(size: 20))
+                                                .foregroundColor(.orange)
+                                        case .downloaded:
+                                            Image(systemName: "arrow.down.circle.fill")
+                                                .font(.system(size: 20))
+                                                .foregroundColor(.green)
+                                        case .downloading(let progress):
+                                            ZStack {
+                                                Circle()
+                                                    .stroke(Color.white.opacity(0.25), lineWidth: 2.5)
+                                                Circle()
+                                                    .trim(from: 0, to: max(0.08, CGFloat(progress)))
+                                                    .stroke(Color.white, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                                                    .rotationEffect(.degrees(-90))
+                                            }
+                                            .frame(width: 20, height: 20)
+                                        }
+                                    }
+                                    .padding(.leading, 8)
+                                }
+                                
+                                Menu {
+                                    if let track = manager.currentTrack, track.isFromTelegram {
+                                        if telegram.isPermanentlyDownloaded(track.url) {
+                                            Button(role: .destructive, action: {
+                                                telegram.removeDownloadedFile(for: track.url)
+                                            }) { Label("Удалить загрузку", systemImage: "trash") }
+                                        } else {
+                                            Button(action: {
+                                                telegram.downloadPermanently(track.url)
+                                            }) { Label("Скачать на устройство", systemImage: "icloud.and.arrow.down") }
+                                        }
+                                    }
+                                    Button(action: {
+                                        if manager.currentTrack != nil { showAddToPlaylist = true }
+                                    }) { Label("Добавить в плейлист", systemImage: "text.badge.plus") }
+                                    Button(action: { showFileInfo = true }) { Label("Свойства файла", systemImage: "info.circle") }
+                                    if let track = manager.currentTrack, telegram.existingPlayableURL(for: track.url) != nil {
+                                        Button(action: { showShareSheet = true }) { Label("Поделиться", systemImage: "square.and.arrow.up") }
+                                    }
                                     Button(action: {
                                         if manager.currentTrack != nil { showMetadataEditor = true }
                                     }) { Label("Редактировать метаданные", systemImage: "tag") }
@@ -2675,7 +5504,7 @@ struct FullPlayerView: View {
                             }
                             .padding(.horizontal, 35)
 
-                            Spacer(minLength: isSmall ? 15 : 25)
+                            Spacer(minLength: isSmall ? 10 : 20)
                             
                             // Native Scrubber
                             VStack(spacing: 6) {
@@ -2696,7 +5525,7 @@ struct FullPlayerView: View {
                                 .foregroundColor(.white.opacity(0.5))
                             }.padding(.horizontal, 35)
 
-                            Spacer(minLength: isSmall ? 15 : 30)
+                            Spacer(minLength: isSmall ? 10 : 25)
                             
                             // Playback Controls
                             HStack(spacing: isSmall ? 40 : 60) {
@@ -2705,16 +5534,24 @@ struct FullPlayerView: View {
                                         .font(.system(size: isSmall ? 28 : 36))
                                 }
                                 Button(action: manager.playPause) {
-                                    Image(systemName: manager.isPlaying ? "pause.fill" : "play.fill")
-                                        .font(.system(size: isSmall ? 44 : 54))
+                                    if manager.isLoadingTrack {
+                                        ProgressView()
+                                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                                            .scaleEffect(1.5)
+                                            .frame(width: isSmall ? 44 : 54, height: isSmall ? 44 : 54)
+                                    } else {
+                                        Image(systemName: manager.isPlaying ? "pause.fill" : "play.fill")
+                                            .font(.system(size: isSmall ? 44 : 54))
+                                    }
                                 }
+                                .disabled(manager.isLoadingTrack)
                                 Button(action: manager.nextTrack) {
                                     Image(systemName: "forward.fill")
                                         .font(.system(size: isSmall ? 28 : 36))
                                 }
                             }.foregroundColor(.white)
 
-                            Spacer(minLength: isSmall ? 20 : 40)
+                            Spacer(minLength: isSmall ? 15 : 30)
                             
                             // Volume Bar
                             VolumeSliderView(value: Binding(
@@ -2722,7 +5559,7 @@ struct FullPlayerView: View {
                                 set: { manager.volume = $0 }
                             )).padding(.horizontal, 40)
                             
-                            Spacer(minLength: isSmall ? 15 : 30)
+                            Spacer(minLength: isSmall ? 10 : 20)
                             
                             // Bottom Actions Bar
                             HStack(spacing: 0) {
@@ -2750,7 +5587,49 @@ struct FullPlayerView: View {
                                 }
                             }
                             .padding(.horizontal, 10)
-                            .padding(.bottom, isSmall ? 20 : 40)
+                            
+                            Spacer(minLength: isSmall ? 15 : 25)
+                            
+                            // Блок "Следующий трек"
+                            if !manager.currentList.isEmpty {
+                                let nextIdx = (manager.currentTrackIndex + 1) % manager.currentList.count
+                                let nextTrackTitle = manager.currentList[nextIdx].title
+                                
+                                Button(action: {
+                                    withAnimation { manager.nextTrack() }
+                                }) {
+                                    VStack(spacing: 3) {
+                                        Text("Следующий трек")
+                                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                                            .foregroundColor(.white.opacity(0.7))
+                                        
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "play.fill")
+                                                .font(.system(size: 12, weight: .black))
+                                            Text(nextTrackTitle)
+                                                .font(.system(size: 16, weight: .bold, design: .rounded))
+                                                .lineLimit(1)
+                                        }
+                                        .foregroundColor(.white)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .padding(.horizontal, 20)
+                                    .background(
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                                .fill(Color.white.opacity(0.15))
+                                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                                .stroke(Color.white.opacity(0.3), lineWidth: 0.5)
+                                        }
+                                    )
+                                }
+                                .buttonStyle(PlainButtonStyle())
+                                .padding(.horizontal, 30)
+                                .padding(.bottom, isSmall ? 15 : 30)
+                            } else {
+                                Spacer(minLength: isSmall ? 15 : 30)
+                            }
                         }
                         .transition(.opacity)
                     }
@@ -2758,6 +5637,12 @@ struct FullPlayerView: View {
                 .frame(width: geo.size.width)
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .coordinateSpace(name: "fullPlayerRoot")
+            .onPreferenceChange(ArtworkFramePreferenceKey.self) { frame in
+                if frame != .zero {
+                    artworkFrame = frame
+                }
+            }
         }
         .preferredColorScheme(.dark)
         .gesture(DragGesture().onEnded { if $0.translation.height > 100 { dismiss() } })
@@ -2767,8 +5652,9 @@ struct FullPlayerView: View {
             }
         }
         .sheet(isPresented: $showShareSheet) {
-            if let currentTrack = manager.currentTrack {
-                ActivityViewController(activityItems: [currentTrack.url])
+            if let currentTrack = manager.currentTrack,
+               let shareable = telegram.existingPlayableURL(for: currentTrack.url) {
+                ActivityViewController(activityItems: [shareable])
             }
         }
         .sheet(isPresented: $showLyricsEditor) {
@@ -2779,6 +5665,11 @@ struct FullPlayerView: View {
         .sheet(isPresented: $showMetadataEditor) {
             if let track = manager.currentTrack {
                 MetadataEditorView(trackURL: track.url)
+            }
+        }
+        .sheet(isPresented: $showAddToPlaylist) {
+            if let track = manager.currentTrack {
+                AddToPlaylistSheet(track: track)
             }
         }
         .onChange(of: manager.currentTrackIndex) { _ in
@@ -2803,6 +5694,26 @@ struct FullPlayerView: View {
         .onAppear {
             manager.syncVolumeWithCurrentMode()
             resetIdleTimer()
+            if !useSimpleBackground && reactiveBackgroundEnabled {
+                pulseDriver.start()
+            }
+        }
+        .onDisappear {
+            pulseDriver.stop()
+        }
+        .onChange(of: useSimpleBackground) { simple in
+            if simple || !reactiveBackgroundEnabled {
+                pulseDriver.stop()
+            } else {
+                pulseDriver.start()
+            }
+        }
+        .onChange(of: reactiveBackgroundEnabled) { enabled in
+            if enabled && !useSimpleBackground {
+                pulseDriver.start()
+            } else {
+                pulseDriver.stop()
+            }
         }
     }
     

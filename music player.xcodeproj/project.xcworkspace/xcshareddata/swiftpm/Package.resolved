@@ -1,0 +1,24 @@
+{
+  "originHash" : "e46f24096337332a1aeec2ca0fc0596da2068e597e0648f45724f8c559529545",
+  "pins" : [
+    {
+      "identity" : "tdlibframework",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Swiftgram/TDLibFramework",
+      "state" : {
+        "revision" : "83b6df6d95320ca42acb1898d67d1c7a6d1c4182",
+        "version" : "1.8.71-f10611ee"
+      }
+    },
+    {
+      "identity" : "tdlibkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Swiftgram/TDLibKit.git",
+      "state" : {
+        "revision" : "8654ff603ad156047b2758ac2e2701687c6b2130",
+        "version" : "1.5.2-tdlib-1.8.71-f10611ee"
+      }
+    }
+  ],
+  "version" : 3
+}
